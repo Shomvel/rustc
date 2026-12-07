@@ -86,6 +86,7 @@ mod variance;
 
 pub use errors::NoVariantNamed;
 use rustc_abi::{CVariadicStatus, ExternAbi};
+use rustc_data_structures::parallel;
 use rustc_hir::attrs::AttributeKind;
 use rustc_hir::def::DefKind;
 use rustc_hir::lints::DelayedLint;
@@ -184,12 +185,35 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
 
         let _: R = tcx.ensure_ok().check_type_wf(());
 
-        for &trait_def_id in tcx.all_local_trait_impls(()).keys() {
-            let _: R = tcx.ensure_ok().coherent_trait(trait_def_id);
+        // KFRC-PATCH: Parallelize independent `coherent_trait` queries + inherent impl checks
+        // (eliminates serial coherence bottleneck under `-Z threads=N`).
+        if tcx.sess.opts.unstable_opts.kfrc_dod
+            && rustc_data_structures::sync::is_dyn_thread_safe()
+        {
+            rustc_data_structures::parallel!(
+                {
+                    rustc_data_structures::sync::par_for_each_in(
+                        tcx.all_local_trait_impls(()).keys(),
+                        |&trait_def_id| {
+                            let _: R = tcx.ensure_ok().coherent_trait(trait_def_id);
+                        },
+                    );
+                },
+                {
+                    let _: R = tcx.ensure_ok().crate_inherent_impls_validity_check(());
+                },
+                {
+                    let _: R = tcx.ensure_ok().crate_inherent_impls_overlap_check(());
+                }
+            );
+        } else {
+            for &trait_def_id in tcx.all_local_trait_impls(()).keys() {
+                let _: R = tcx.ensure_ok().coherent_trait(trait_def_id);
+            }
+            // these queries are executed for side-effects (error reporting):
+            let _: R = tcx.ensure_ok().crate_inherent_impls_validity_check(());
+            let _: R = tcx.ensure_ok().crate_inherent_impls_overlap_check(());
         }
-        // these queries are executed for side-effects (error reporting):
-        let _: R = tcx.ensure_ok().crate_inherent_impls_validity_check(());
-        let _: R = tcx.ensure_ok().crate_inherent_impls_overlap_check(());
     });
 
     // KFRC-PATCH: Pillar 13 (Signature-Level Early Pipelining) & Pillar 7 (Closed-World CHA).

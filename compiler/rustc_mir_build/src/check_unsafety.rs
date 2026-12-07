@@ -1166,6 +1166,25 @@ pub(crate) fn check_unsafety(tcx: TyCtxt<'_>, def: LocalDefId) {
         return;
     }
 
+    // KFRC-PATCH: Wave 2 #1 — Pure-literal `const` arrays/slices synthesized directly by
+    // `trivial_const` contain zero `unsafe` blocks, calls, or raw-ptr derefs; skip forcing
+    // `thir_body` + `mir_built` for them!
+    if tcx.sess.opts.unstable_opts.kfrc_dod
+        && matches!(
+            tcx.def_kind(def),
+            rustc_hir::def::DefKind::Const | rustc_hir::def::DefKind::AssocConst
+        )
+        && let Some(body) = tcx.hir_maybe_body_owned_by(def)
+        && matches!(
+            body.value.kind,
+            hir::ExprKind::AddrOf(_, _, hir::Expr { kind: hir::ExprKind::Array(_), .. })
+                | hir::ExprKind::Array(_)
+        )
+        && tcx.is_trivial_const(def)
+    {
+        return;
+    }
+
     let Ok((thir, expr)) = tcx.thir_body(def) else { return };
     // Runs all other queries that depend on THIR.
     tcx.ensure_done().mir_built(def);

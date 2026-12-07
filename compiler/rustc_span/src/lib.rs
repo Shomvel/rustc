@@ -171,7 +171,17 @@ pub fn with_session_globals<R, F>(f: F) -> R
 where
     F: FnOnce(&SessionGlobals) -> R,
 {
-    SESSION_GLOBALS.with(f)
+    // KFRC-PATCH: Support persistent `kfrc-rustc-server` worker threads via a single
+    // lock-free `AtomicPtr<SessionGlobals>` (0 broadcast barriers per request).
+    if SESSION_GLOBALS.is_set() {
+        SESSION_GLOBALS.with(f)
+    } else {
+        let ptr = WORKER_SESSION_GLOBALS.load(std::sync::atomic::Ordering::Acquire);
+        assert!(!ptr.is_null(), "SESSION_GLOBALS is not set on this thread");
+        // SAFETY: Guaranteed valid for the duration of the synchronous request `install`
+        // and cleared in a `defer!` guard before `SessionGlobals` drops.
+        f(unsafe { &*ptr })
+    }
 }
 
 /// Default edition, no source map.
@@ -179,10 +189,24 @@ pub fn create_default_session_globals_then<R>(f: impl FnOnce() -> R) -> R {
     create_session_globals_then(edition::DEFAULT_EDITION, &[], None, f)
 }
 
+// KFRC-PATCH: Install/clear per-request `SessionGlobals` pointer for persistent server workers.
+#[inline]
+pub unsafe fn set_worker_session_globals_ptr(ptr: *const SessionGlobals) {
+    WORKER_SESSION_GLOBALS.store(ptr.cast_mut(), std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub unsafe fn clear_worker_session_globals_ptr() {
+    WORKER_SESSION_GLOBALS.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+}
+
 // If this ever becomes non thread-local, `decode_syntax_context`
 // and `decode_expn_id` will need to be updated to handle concurrent
 // deserialization.
 scoped_tls::scoped_thread_local!(static SESSION_GLOBALS: SessionGlobals);
+
+static WORKER_SESSION_GLOBALS: std::sync::atomic::AtomicPtr<SessionGlobals> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 #[derive(Default)]
 pub struct MetavarSpansMap(FreezeLock<UnordMap<Span, (Span, bool)>>);

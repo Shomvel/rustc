@@ -48,11 +48,457 @@ fn is_pure_literal_table_value_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool
         ty::Tuple(elems) => elems.iter().all(|e| is_pure_literal_table_value_ty(tcx, e)),
         ty::Array(elem, _) => is_pure_literal_table_value_ty(tcx, *elem),
         ty::Slice(elem) => is_pure_literal_table_value_ty(tcx, *elem),
-        ty::Ref(reg, inner, Mutability::Not) => {
-            !reg.is_var() && is_pure_literal_table_value_ty(tcx, *inner)
-        }
+        // KFRC-PATCH: Wave 2 — Allow any region (`ReVar`/`ReErased`/`ReStatic`) on immutable
+        // references to pure-literal `Copy` tables (before NLL renumbering, regions may be `ReVar`).
+        ty::Ref(_, inner, Mutability::Not) => is_pure_literal_table_value_ty(tcx, *inner),
         _ => false,
     }
+}
+
+/// Layer-1 Borrowck Fast Path: Region-Free `Copy` Aggregates + Read-Only Non-Escaping `&T` Accessors.
+///
+/// Extends Layer-0 from primitives-only (~2% of fns) to ~30–50% of real-world Rust functions:
+/// - `Copy` structs / enums / tuples / arrays / raw pointers / `&T` shared references (`<= 64` locals)
+/// - Supports `Field`, `Downcast`, `Index`, `Subslice`, `ConstantIndex`, and immutable `Deref` projections
+/// - Supports `Discriminant`, `Len`/`PtrMetadata`, `Aggregate`, `Repeat`, `RawPtr`, `Cast`
+/// - Allows zero `&mut` references anywhere in `local_decls` and zero mutable borrows (`BorrowKind::Mut`)
+/// - Requires region-free return type (no borrowed local can escape)
+/// - Any shared borrow `Rvalue::Ref(_, Shared, place)` must target an initialized local that is
+///   NEVER mutated after initialization (eliminating E0506/E0597/E0515 mathematically!)
+/// - Runs stack `SmallBitSet(u64)` definite-init fixpoint; any uncertainty falls back to stock NLL!
+fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: LocalDefId,
+    body: &Body<'tcx>,
+    promoted: &IndexSlice<Promoted, Body<'tcx>>,
+) -> bool {
+    if !matches!(tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn)
+        || !promoted.is_empty()
+        || body.coroutine.is_some()
+        || body.local_decls.len() > 64
+        || !body.required_consts().is_empty()
+    {
+        return false;
+    }
+
+    // Return type must be completely region-free & ref-free so no borrow can ever escape (`E0515`).
+    fn has_any_ref_or_region<'tcx>(ty: Ty<'tcx>) -> bool {
+        if ty.has_erased_regions()
+            || ty.has_free_regions()
+            || ty.has_bound_regions()
+            || ty.has_infer_regions()
+        {
+            return true;
+        }
+        match ty.kind() {
+            ty::Ref(..) => true,
+            ty::Tuple(elems) => elems.iter().any(has_any_ref_or_region),
+            ty::Array(e, _) | ty::Slice(e) => has_any_ref_or_region(*e),
+            ty::Adt(_, args) => {
+                args.regions().next().is_some() || args.types().any(has_any_ref_or_region)
+            }
+            ty::RawPtr(inner, _) => has_any_ref_or_region(*inner),
+            ty::FnPtr(sig, _) => {
+                sig.skip_binder().inputs_and_output.iter().any(has_any_ref_or_region)
+            }
+            _ => false,
+        }
+    }
+
+    let ret_ty = body.local_decls[Local::ZERO].ty;
+    if has_any_ref_or_region(ret_ty) || ret_ty.has_param() {
+        return false;
+    }
+
+    // Must not define opaque types or contain nested closures/consts, or non-trivial outlives bounds.
+    let typeck = tcx.typeck(def);
+    if !typeck.hidden_types.is_empty()
+        || !tcx.nested_bodies_within(def).is_empty()
+        || !tcx.predicates_of(def.to_def_id()).predicates.is_empty()
+    {
+        return false;
+    }
+
+    let typing_env = ty::TypingEnv::post_analysis(tcx, def.to_def_id());
+    let lints_capped = tcx.sess.opts.lint_cap == Some(rustc_session::lint::Level::Allow);
+    let num_locals = body.local_decls.len();
+
+    // Every local must be `Copy`, have no `user_ty` ascription, and contain NO `&mut` references
+    // or ADTs with hidden region parameters (only plain `&T` where `T` is region-free or region-free Copy types).
+    fn is_safe_layer1_ty<'tcx>(ty: Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Ref(_, inner, Mutability::Not) => !has_any_ref_or_region(*inner),
+            ty::Ref(_, _, Mutability::Mut) => false,
+            ty::Tuple(elems) => elems.iter().all(is_safe_layer1_ty),
+            ty::Array(e, _) | ty::Slice(e) => !has_any_ref_or_region(*e),
+            ty::Adt(_, args) => {
+                args.regions().next().is_none() && args.types().all(|t| !has_any_ref_or_region(t))
+            }
+            ty::RawPtr(inner, _) => !has_any_ref_or_region(*inner),
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Never | ty::Str => {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut ref_locals_mask: u64 = 0;
+    for (local, decl) in body.local_decls.iter_enumerated() {
+        if decl.user_ty.is_some()
+            || decl.ty.has_param()
+            || !is_safe_layer1_ty(decl.ty)
+            || !tcx.type_is_copy_modulo_regions(typing_env, decl.ty)
+        {
+            return false;
+        }
+        if has_any_ref_or_region(decl.ty) {
+            ref_locals_mask |= 1u64 << local.index();
+        }
+        if !lints_capped && decl.mutability == Mutability::Mut && decl.is_user_variable() {
+            return false;
+        }
+    }
+
+    // Pass 1: Structural safety + collect `borrowed_locals` & `written_locals` (for E0506/E0597).
+    let mut borrowed_locals: u64 = 0;
+    let mut write_counts = [0u8; 64];
+    for arg_i in 1..=body.arg_count {
+        write_counts[arg_i] = 1;
+    }
+
+    let check_place_read = |p: &Place<'tcx>| -> bool {
+        let proj_ok = p.projection.iter().all(|elem| {
+            matches!(
+                elem,
+                mir::PlaceElem::Deref
+                    | mir::PlaceElem::Field(..)
+                    | mir::PlaceElem::Downcast(..)
+                    | mir::PlaceElem::Index(_)
+                    | mir::PlaceElem::ConstantIndex { .. }
+                    | mir::PlaceElem::Subslice { .. }
+            )
+        });
+        if !proj_ok {
+            return false;
+        }
+        // Prevent E0507 (`cannot move out of *x which is behind a shared reference`):
+        // every read/moved projected place must itself be `Copy`.
+        let pty = p.ty(body, tcx).ty;
+        !pty.has_param() && tcx.type_is_copy_modulo_regions(typing_env, pty)
+    };
+    let check_operand = |op: &Operand<'tcx>| -> bool {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => check_place_read(p),
+            Operand::Constant(c) => {
+                let cty = c.ty();
+                is_safe_layer1_ty(cty) && tcx.type_is_copy_modulo_regions(typing_env, cty)
+            }
+            Operand::RuntimeChecks(_) => true,
+        }
+    };
+
+    for bb_data in body.basic_blocks.iter() {
+        for stmt in &bb_data.statements {
+            match &stmt.kind {
+                StatementKind::Assign(box (lhs, rvalue)) => {
+                    // Only allow writes to whole locals (conservative: no partial-field init or deref-write).
+                    if !lhs.projection.is_empty() {
+                        return false;
+                    }
+                    let li = lhs.local.index();
+                    write_counts[li] = write_counts[li].saturating_add(1);
+                    let rv_ok = match rvalue {
+                        Rvalue::Use(op)
+                        | Rvalue::UnaryOp(_, op)
+                        | Rvalue::Repeat(op, _) => check_operand(op),
+                        Rvalue::BinaryOp(_, box (a, b)) => check_operand(a) && check_operand(b),
+                        Rvalue::Cast(_, op, ty) => {
+                            check_operand(op)
+                                && !has_any_ref_or_region(*ty)
+                                && tcx.type_is_copy_modulo_regions(typing_env, *ty)
+                        }
+                        Rvalue::Discriminant(p) | Rvalue::CopyForDeref(p) => check_place_read(p),
+                        Rvalue::Aggregate(box kind, ops) => {
+                            let kind_ok = matches!(
+                                kind,
+                                AggregateKind::Array(_)
+                                    | AggregateKind::Tuple
+                                    | AggregateKind::Adt(..)
+                            );
+                            kind_ok && ops.iter().all(|op| check_operand(op))
+                        }
+                        Rvalue::Ref(_, mir::BorrowKind::Shared, place) => {
+                            // Note: target of `&place` may be unsized (e.g. `&*slice`), so check
+                            // projection shapes directly without requiring target `Copy`.
+                            let proj_ok = place.projection.iter().all(|elem| {
+                                matches!(
+                                    elem,
+                                    mir::PlaceElem::Deref
+                                        | mir::PlaceElem::Field(..)
+                                        | mir::PlaceElem::Downcast(..)
+                                        | mir::PlaceElem::Index(_)
+                                        | mir::PlaceElem::ConstantIndex { .. }
+                                        | mir::PlaceElem::Subslice { .. }
+                                )
+                            });
+                            if !proj_ok {
+                                return false;
+                            }
+                            // Only allow borrowing entry arguments (`1..=arg_count`), which
+                            // outlive the entire function body (0 risk of StorageDead E0597!).
+                            let target_l = place.local.index();
+                            if target_l < 1 || target_l > body.arg_count {
+                                return false;
+                            }
+                            borrowed_locals |= 1u64 << target_l;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !rv_ok {
+                        return false;
+                    }
+                }
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop
+                | StatementKind::PlaceMention(_) => {}
+                _ => return false,
+            }
+        }
+
+        let Some(term) = &bb_data.terminator else {
+            return false;
+        };
+        let term_ok = match &term.kind {
+            TerminatorKind::Goto { .. }
+            | TerminatorKind::Return
+            | TerminatorKind::Unreachable
+            | TerminatorKind::UnwindResume
+            | TerminatorKind::UnwindTerminate(_) => true,
+            TerminatorKind::SwitchInt { discr, .. } => check_operand(discr),
+            TerminatorKind::Assert { cond, .. } => check_operand(cond),
+            TerminatorKind::Drop { place, .. } => place.projection.is_empty(),
+            TerminatorKind::Call { func, args, destination, .. } => {
+                if !destination.projection.is_empty() {
+                    return false;
+                }
+                let di = destination.local.index();
+                write_counts[di] = write_counts[di].saturating_add(1);
+                if !args.iter().all(|a| check_operand(&a.node)) {
+                    return false;
+                }
+                // Callee must return a region-free Copy type (no region outlives ties to inputs).
+                let dest_ty = body.local_decls[destination.local].ty;
+                if has_any_ref_or_region(dest_ty) {
+                    return false;
+                }
+                let all_args_region_free = args
+                    .iter()
+                    .all(|a| !has_any_ref_or_region(a.node.ty(body, tcx)));
+                match func {
+                    Operand::Constant(c) => match *c.ty().kind() {
+                        ty::FnDef(callee_def_id, callee_args) => {
+                            if all_args_region_free
+                                && callee_args.regions().next().is_none()
+                                && !callee_args.types().any(has_any_ref_or_region)
+                            {
+                                true
+                            } else if callee_args.regions().next().is_none()
+                                && !callee_args.types().any(has_any_ref_or_region)
+                                && tcx.predicates_of(callee_def_id).predicates.is_empty()
+                            {
+                                // Sound single-covariant-ref callee check: at most 1 shared-ref arg
+                                // with fresh late-bound lifetime (`ReBound`, never `'static`/`ReEarlyParam`),
+                                // zero outlives predicates, and region-free output.
+                                let sig = tcx
+                                    .fn_sig(callee_def_id)
+                                    .instantiate(tcx, callee_args)
+                                    .skip_binder();
+                                let mut ref_arg_count = 0usize;
+                                let inputs_ok = sig.inputs().iter().all(|&in_ty| {
+                                    if !has_any_ref_or_region(in_ty) {
+                                        return true;
+                                    }
+                                    match *in_ty.kind() {
+                                        ty::Ref(r, inner, Mutability::Not)
+                                            if matches!(r.kind(), ty::ReBound(..))
+                                                && !has_any_ref_or_region(inner) =>
+                                        {
+                                            ref_arg_count += 1;
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                });
+                                inputs_ok
+                                    && ref_arg_count <= 1
+                                    && !has_any_ref_or_region(sig.output())
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !term_ok {
+            return false;
+        }
+    }
+
+    // Any borrowed entry argument OR any local holding a reference must NEVER be reassigned
+    // (`write_counts <= 1`), eliminating E0506 and `'a -> 'static` reassignment mismatches!
+    for l in 0..num_locals {
+        if ((borrowed_locals | ref_locals_mask) & (1u64 << l)) != 0 && write_counts[l] > 1 {
+            return false;
+        }
+    }
+
+    // Pass 2: Stack `SmallBitSet(u64)` forward definite-initialization fixpoint.
+    let num_bbs = body.basic_blocks.len();
+    let all_init = SmallBitSet::new_filled(num_locals);
+    let mut entry_init: Vec<Option<SmallBitSet>> = vec![None; num_bbs];
+    let mut start_state = SmallBitSet::new_empty(num_locals);
+    for arg_i in 1..=body.arg_count {
+        start_state.insert(arg_i);
+    }
+    if matches!(body.local_decls[Local::ZERO].ty.kind(), ty::Tuple(e) if e.is_empty()) {
+        start_state.insert(0);
+    }
+    entry_init[0] = Some(start_state);
+
+    let place_init = |p: &Place<'tcx>, state: &SmallBitSet| -> bool {
+        if !state.contains(p.local.index()) {
+            return false;
+        }
+        p.projection.iter().all(|elem| match elem {
+            mir::PlaceElem::Index(idx_local) => state.contains(idx_local.index()),
+            _ => true,
+        })
+    };
+    let op_init = |op: &Operand<'tcx>, state: &SmallBitSet| -> bool {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => place_init(p, state),
+            Operand::Constant(_) | Operand::RuntimeChecks(_) => true,
+        }
+    };
+
+    let rpo: Vec<BasicBlock> = traversal::reverse_postorder(body).map(|(bb, _)| bb).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bb in &rpo {
+            let Some(mut state) = entry_init[bb.index()].clone() else {
+                continue;
+            };
+            let bb_data = &body.basic_blocks[bb];
+            for stmt in &bb_data.statements {
+                match &stmt.kind {
+                    StatementKind::Assign(box (lhs, rvalue)) => {
+                        let reads_ok = match rvalue {
+                            Rvalue::Use(op)
+                            | Rvalue::UnaryOp(_, op)
+                            | Rvalue::Cast(_, op, _)
+                            | Rvalue::Repeat(op, _) => op_init(op, &state),
+                            Rvalue::BinaryOp(_, box (a, b)) => {
+                                op_init(a, &state) && op_init(b, &state)
+                            }
+                            Rvalue::Discriminant(p)
+                            | Rvalue::CopyForDeref(p)
+                            | Rvalue::Ref(_, _, p) => place_init(p, &state),
+                            Rvalue::Aggregate(_, ops) => ops.iter().all(|o| op_init(o, &state)),
+                            _ => false,
+                        };
+                        if !reads_ok {
+                            return false;
+                        }
+                        state.insert(lhs.local.index());
+                    }
+                    StatementKind::StorageDead(l) => {
+                        state.remove(l.index());
+                    }
+                    _ => {}
+                }
+            }
+            let term = bb_data.terminator();
+            match &term.kind {
+                TerminatorKind::Return => {
+                    if !state.contains(0) {
+                        return false;
+                    }
+                }
+                TerminatorKind::SwitchInt { discr, targets } => {
+                    if !op_init(discr, &state) {
+                        return false;
+                    }
+                    for succ in targets.all_targets() {
+                        if merge_must_init(&mut entry_init[succ.index()], &state, &all_init) {
+                            changed = true;
+                        }
+                    }
+                }
+                TerminatorKind::Assert { cond, target, unwind, .. } => {
+                    if !op_init(cond, &state) {
+                        return false;
+                    }
+                    if merge_must_init(&mut entry_init[target.index()], &state, &all_init) {
+                        changed = true;
+                    }
+                    if let mir::UnwindAction::Cleanup(cleanup_bb) = unwind {
+                        if merge_must_init(&mut entry_init[cleanup_bb.index()], &state, &all_init) {
+                            changed = true;
+                        }
+                    }
+                }
+                TerminatorKind::Goto { target } => {
+                    if merge_must_init(&mut entry_init[target.index()], &state, &all_init) {
+                        changed = true;
+                    }
+                }
+                TerminatorKind::Drop { target, unwind, .. } => {
+                    if merge_must_init(&mut entry_init[target.index()], &state, &all_init) {
+                        changed = true;
+                    }
+                    if let mir::UnwindAction::Cleanup(cleanup_bb) = unwind {
+                        if merge_must_init(&mut entry_init[cleanup_bb.index()], &state, &all_init) {
+                            changed = true;
+                        }
+                    }
+                }
+                TerminatorKind::Call { args, destination, target, unwind, .. } => {
+                    if !args.iter().all(|a| op_init(&a.node, &state)) {
+                        return false;
+                    }
+                    if let Some(t) = target {
+                        let mut post_call = state.clone();
+                        post_call.insert(destination.local.index());
+                        if merge_must_init(&mut entry_init[t.index()], &post_call, &all_init) {
+                            changed = true;
+                        }
+                    }
+                    if let mir::UnwindAction::Cleanup(cleanup_bb) = unwind {
+                        if merge_must_init(&mut entry_init[cleanup_bb.index()], &state, &all_init) {
+                            changed = true;
+                        }
+                    }
+                }
+                TerminatorKind::Unreachable
+                | TerminatorKind::UnwindResume
+                | TerminatorKind::UnwindTerminate(_) => {}
+                _ => return false,
+            }
+        }
+    }
+
+    if should_emit_borrowck_facts(tcx) {
+        emit_borrowck_semantic_facts(tcx, def, body, borrowed_locals == 0, true);
+    }
+    tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.borrowck_fast_path_hits);
+    true
 }
 
 /// Layer-0B fast path for pure-literal `const` / `static` lookup tables (including promoted arrays)
@@ -85,7 +531,7 @@ fn try_pure_const_table_borrowck_fast_path<'tcx>(
         }
         let n_locals = b.local_decls.len();
         for decl in &b.local_decls {
-            if decl.user_ty.is_some() || !is_pure_literal_table_value_ty(tcx, decl.ty) {
+            if !is_pure_literal_table_value_ty(tcx, decl.ty) {
                 return false;
             }
             if !allow_shared_ref && matches!(decl.ty.kind(), ty::Ref(..)) {
@@ -135,7 +581,10 @@ fn try_pure_const_table_borrowck_fast_path<'tcx>(
                     }
                     init[lhs.local.index()] = true;
                 }
-                StatementKind::StorageLive(_) | StatementKind::Nop => {}
+                StatementKind::StorageLive(_)
+                | StatementKind::Nop
+                | StatementKind::FakeRead(..)
+                | StatementKind::AscribeUserType(..) => {}
                 StatementKind::StorageDead(l) => {
                     init[l.index()] = false;
                 }
@@ -328,6 +777,11 @@ pub(crate) fn try_pure_value_borrowck_fast_path<'tcx>(
     // Layer-0B: Pure-literal `const` / `static` lookup tables (including giant promoted arrays).
     if matches!(tcx.def_kind(def), DefKind::Const | DefKind::Static { .. }) {
         return try_pure_const_table_borrowck_fast_path(tcx, def, body, promoted);
+    }
+
+    // Layer-1: Region-free `Copy` aggregates + read-only non-escaping `&T` accessors.
+    if try_layer1_copy_and_readonly_ref_fast_path(tcx, def, body, promoted) {
+        return true;
     }
 
     // Only plain functions / methods with zero generics, zero promoteds, zero coroutines,

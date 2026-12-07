@@ -348,6 +348,25 @@ fn mir_keys(tcx: TyCtxt<'_>, (): ()) -> FxIndexSet<LocalDefId> {
 }
 
 fn mir_const_qualif(tcx: TyCtxt<'_>, def: LocalDefId) -> ConstQualifs {
+    // KFRC-PATCH: Wave 2 #1 — Pure-literal `const` arrays/slices synthesized directly by
+    // `trivial_const` are pure `Copy + Freeze` with no drop/interior-mutability; return
+    // `ConstQualifs::default()` without forcing `mir_built`.
+    if tcx.sess.opts.unstable_opts.kfrc_dod
+        && matches!(tcx.def_kind(def), DefKind::Const | DefKind::AssocConst)
+        && let Some(body) = tcx.hir_maybe_body_owned_by(def)
+        && matches!(
+            body.value.kind,
+            rustc_hir::ExprKind::AddrOf(
+                _,
+                _,
+                rustc_hir::Expr { kind: rustc_hir::ExprKind::Array(_), .. }
+            ) | rustc_hir::ExprKind::Array(_)
+        )
+        && tcx.is_trivial_const(def)
+    {
+        return ConstQualifs::default();
+    }
+
     // N.B., this `borrow()` is guaranteed to be valid (i.e., the value
     // cannot yet be stolen), because `mir_promoted()`, which steals
     // from `mir_built()`, forces this query to execute before

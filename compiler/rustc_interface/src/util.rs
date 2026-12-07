@@ -194,6 +194,112 @@ pub(crate) fn run_in_thread_pool_with_globals<
 
     let thread_stack_size = init_stack_size(thread_builder_diag);
 
+    // KFRC-PATCH: Persistent Rayon ThreadPool + `sync::Registry` reuse in `kfrc-rustc-server`.
+    // Eliminates per-request `pthread_create` + 8MB stack `mprotect` + OS thread join overhead.
+    if std::env::var_os("KFRC_SERVER_ACTIVE").is_some() && sync::is_dyn_thread_safe() {
+        use std::sync::{Mutex, OnceLock};
+
+        use rustc_data_structures::fx::FxHashMap;
+
+        struct PersistentPool {
+            pool: rustc_thread_pool::ThreadPool,
+            active_gcx: Arc<Mutex<Option<FromDyn<CurrentGcx>>>>,
+            proxy: Arc<Proxy>,
+        }
+
+        static SERVER_POOLS: OnceLock<Mutex<FxHashMap<usize, Arc<PersistentPool>>>> =
+            OnceLock::new();
+
+        let pools = SERVER_POOLS.get_or_init(|| Mutex::new(FxHashMap::default()));
+        let server_pool = {
+            let mut guard = pools.lock().unwrap();
+            Arc::clone(guard.entry(threads).or_insert_with(|| {
+                let registry = sync::Registry::new(std::num::NonZero::new(threads).unwrap());
+                let proxy = Proxy::new();
+                let proxy_ = Arc::clone(&proxy);
+                let proxy__ = Arc::clone(&proxy);
+                let active_gcx: Arc<Mutex<Option<FromDyn<CurrentGcx>>>> =
+                    Arc::new(Mutex::new(None));
+                let active_gcx_dl = Arc::clone(&active_gcx);
+                let pool = rustc_thread_pool::ThreadPoolBuilder::new()
+                    .thread_name(|_| "rustc-kfrc".to_string())
+                    .acquire_thread_handler(move || proxy_.acquire_thread())
+                    .release_thread_handler(move || proxy__.release_thread())
+                    .num_threads(threads)
+                    .start_handler(move |_| {
+                        registry.register();
+                    })
+                    .deadlock_handler(move || {
+                        let gcx_opt = active_gcx_dl.lock().unwrap().clone();
+                        let Some(current_gcx2) = gcx_opt else { return };
+                        let rt_registry = rustc_thread_pool::Registry::current();
+                        let sg_addr = rustc_span::with_session_globals(|sg| {
+                            sg as *const SessionGlobals as usize
+                        });
+                        thread::Builder::new()
+                            .name("rustc query cycle handler".to_string())
+                            .spawn(move || {
+                                let on_panic = defer(|| {
+                                    eprintln!("internal compiler error: query cycle handler thread panicked, aborting process");
+                                    process::abort();
+                                });
+                                current_gcx2.access(|gcx| {
+                                    tls::enter_context(&tls::ImplicitCtxt::new(gcx), || {
+                                        tls::with(|tcx| {
+                                            let query_map = rustc_span::set_session_globals_then(
+                                                unsafe { &*(sg_addr as *const SessionGlobals) },
+                                                || {
+                                                    QueryCtxt::new(tcx)
+                                                        .collect_active_jobs(false)
+                                                        .expect("failed to collect active queries in deadlock handler")
+                                                },
+                                            );
+                                            break_query_cycles(query_map, &rt_registry);
+                                        })
+                                    })
+                                });
+                                on_panic.disable();
+                            })
+                            .unwrap();
+                    })
+                    .stack_size(thread_stack_size)
+                    .build()
+                    .unwrap_or_else(|err| {
+                        thread_builder_diag.early_fatal(format!(
+                            "failed to spawn persistent kfrc-server thread pool ({threads} threads): {err}"
+                        ));
+                    });
+                Arc::new(PersistentPool { pool, active_gcx, proxy })
+            }))
+        };
+
+        let current_gcx = FromDyn::from(CurrentGcx::new());
+        *server_pool.active_gcx.lock().unwrap() = Some(current_gcx.clone());
+        let proxy = Arc::clone(&server_pool.proxy);
+
+        return rustc_span::create_session_globals_then(
+            edition,
+            extra_symbols,
+            Some(sm_inputs),
+            || {
+                rustc_span::with_session_globals(|session_globals| {
+                    unsafe {
+                        rustc_span::set_worker_session_globals_ptr(
+                            session_globals as *const SessionGlobals,
+                        );
+                    }
+                    let _cleanup = defer(|| {
+                        unsafe {
+                            rustc_span::clear_worker_session_globals_ptr();
+                        }
+                        *server_pool.active_gcx.lock().unwrap() = None;
+                    });
+                    server_pool.pool.install(|| f(current_gcx.into_inner(), proxy))
+                })
+            },
+        );
+    }
+
     let registry = sync::Registry::new(std::num::NonZero::new(threads).unwrap());
 
     if !sync::is_dyn_thread_safe() {

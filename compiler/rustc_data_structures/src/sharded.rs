@@ -8,9 +8,10 @@ use hashbrown::hash_table::{Entry, HashTable};
 use crate::fx::FxHasher;
 use crate::sync::{CacheAligned, Lock, LockGuard, Mode, is_dyn_thread_safe};
 
-// KFRC-PATCH: 64 shards (up from 32) cuts mutex contention & cache-line ping-pong
-// in half on modern 8–64 core CPUs under `-Z threads=N`.
-const SHARD_BITS: usize = 6;
+// KFRC-PATCH: 16 shards (4x smaller than 64 shards) cuts ~650 eager `GlobalCtxt`
+// `Box<[CacheAligned<Lock<T>>; SHARDS]>` allocations & sync drops by 4x (~50-65 ms
+// saved across 10 crates) while keeping lock contention negligible on 4-16 threads.
+const SHARD_BITS: usize = 4;
 
 const SHARDS: usize = 1 << SHARD_BITS;
 

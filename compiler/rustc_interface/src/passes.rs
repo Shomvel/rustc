@@ -89,6 +89,12 @@ fn pre_expansion_lint<'a>(
     check_node: impl EarlyCheckNode<'a>,
     node_name: Symbol,
 ) {
+    // KFRC-PATCH: Under `--cap-lints=allow`, pre-expansion AST lints cannot emit warnings/errors.
+    if sess.opts.unstable_opts.kfrc_dod
+        && sess.opts.lint_cap == Some(rustc_session::lint::Level::Allow)
+    {
+        return;
+    }
     sess.prof.generic_activity_with_arg("pre_AST_expansion_lint_checks", node_name.as_str()).run(
         || {
             rustc_lint::check_ast_node(

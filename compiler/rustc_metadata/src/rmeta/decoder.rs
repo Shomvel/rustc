@@ -88,10 +88,8 @@ pub(crate) struct CrateMetadata {
     // --- Some data pre-decoded from the metadata blob, usually for performance ---
     /// Data about the top-level items in a crate, as well as various crate-level metadata.
     root: CrateRoot,
-    /// Trait impl data.
-    /// FIXME: Used only from queries and can use query cache,
-    /// so pre-decoding can probably be avoided.
-    trait_impls: FxIndexMap<(u32, DefIndex), LazyArray<(DefIndex, Option<SimplifiedType>)>>,
+    /// Trait impl data (shared across sessions in `kfrc-rustc-server` via `Arc<PredecodedTables>`).
+    predecoded: Arc<PredecodedTables>,
     /// Inherent impls which do not follow the normal coherence rules.
     ///
     /// These can be introduced using either `#![rustc_coherence_is_core]`
@@ -101,14 +99,12 @@ pub(crate) struct CrateMetadata {
     raw_proc_macros: Option<&'static [ProcMacro]>,
     /// Source maps for code from the crate.
     source_map_import_info: Lock<Vec<Option<ImportedSourceFile>>>,
-    /// For every definition in this crate, maps its `DefPathHash` to its `DefIndex`.
-    def_path_hash_map: DefPathHashMapRef<'static>,
     /// Likewise for ExpnHash.
     expn_hash_map: OnceLock<UnhashMap<ExpnHash, ExpnIndex>>,
     /// Used for decoding interpret::AllocIds in a cached & thread-safe manner.
     alloc_decoding_state: AllocDecodingState,
-    /// Caches decoded `DefKey`s.
-    def_key_cache: Lock<FxHashMap<DefIndex, DefKey>>,
+    /// KFRC-PATCH: Sharded `DefKey` cache eliminates coherence lock contention under `-Z threads=N`.
+    def_key_cache: rustc_data_structures::sharded::Sharded<FxHashMap<DefIndex, DefKey>>,
 
     // --- Other significant crate properties ---
     /// ID of this crate, from the current compilation session's point of view.
@@ -1415,7 +1411,7 @@ impl<'a> CrateMetadataRef<'a> {
 
     /// Decodes all trait impls in the crate (for rustdoc).
     fn get_trait_impls(self, tcx: TyCtxt<'_>) -> impl Iterator<Item = DefId> {
-        self.cdata.trait_impls.values().flat_map(move |impls| {
+        self.cdata.predecoded.trait_impls.values().flat_map(move |impls| {
             impls.decode((self, tcx)).map(move |(impl_index, _)| self.local_def_id(impl_index))
         })
     }
@@ -1433,7 +1429,7 @@ impl<'a> CrateMetadataRef<'a> {
         tcx: TyCtxt<'tcx>,
         trait_def_id: DefId,
     ) -> &'tcx [(DefId, Option<SimplifiedType>)] {
-        if self.trait_impls.is_empty() {
+        if self.predecoded.trait_impls.is_empty() {
             return &[];
         }
 
@@ -1444,7 +1440,7 @@ impl<'a> CrateMetadataRef<'a> {
             None => return &[],
         };
 
-        if let Some(impls) = self.trait_impls.get(&key) {
+        if let Some(impls) = self.predecoded.trait_impls.get(&key) {
             tcx.arena.alloc_from_iter(
                 impls
                     .decode((self, tcx))
@@ -1544,7 +1540,7 @@ impl<'a> CrateMetadataRef<'a> {
 
     #[inline]
     fn def_key(self, index: DefIndex) -> DefKey {
-        *self.def_key_cache.lock().entry(index).or_insert_with(|| {
+        *self.def_key_cache.lock_shard_by_value(&index).entry(index).or_insert_with(|| {
             self.root.tables.def_keys.get(&self.blob, index).unwrap().decode(&self.blob)
         })
     }
@@ -1569,7 +1565,7 @@ impl<'a> CrateMetadataRef<'a> {
 
     #[inline]
     fn def_path_hash_to_def_index(self, hash: DefPathHash) -> Option<DefIndex> {
-        self.def_path_hash_map.def_path_hash_to_def_index(&hash)
+        self.predecoded.def_path_hash_map.def_path_hash_to_def_index(&hash)
     }
 
     fn expn_hash_to_expn_id(self, tcx: TyCtxt<'_>, index_guess: u32, hash: ExpnHash) -> ExpnId {
@@ -1887,26 +1883,20 @@ impl CrateMetadata {
         private_dep: bool,
         host_hash: Option<Svh>,
     ) -> CrateMetadata {
-        let trait_impls = root
-            .impls
-            .decode(&blob)
-            .map(|trait_impls| (trait_impls.trait_id, trait_impls.impls))
-            .collect();
+        // KFRC-PATCH: Wave 2 #2 — Reuse session-independent pre-decoded `trait_impls`,
+        // `def_path_hash_map`, and `interpret_alloc_offsets` across `kfrc-rustc-server`
+        // requests keyed by the stable `PersistentMetadataCache` blob pointer.
+        let predecoded = get_or_build_predecoded_tables(&blob, &root);
         let alloc_decoding_state =
-            AllocDecodingState::new(root.interpret_alloc_index.decode(&blob).collect());
-
-        // Pre-decode the DefPathHash->DefIndex table. This is a cheap operation
-        // that does not copy any data. It just does some data verification.
-        let def_path_hash_map = root.def_path_hash_map.decode(&blob);
+            AllocDecodingState::new(predecoded.interpret_alloc_offsets.to_vec());
 
         let mut cdata = CrateMetadata {
             blob,
             root,
-            trait_impls,
+            predecoded,
             incoherent_impls: Default::default(),
             raw_proc_macros,
             source_map_import_info: Lock::new(Vec::new()),
-            def_path_hash_map,
             expn_hash_map: Default::default(),
             alloc_decoding_state,
             cnum,
@@ -2068,4 +2058,51 @@ impl CrateMetadata {
 
         None
     }
+}
+
+// KFRC-PATCH: Wave 2 #2 — Session-independent pre-decoded metadata tables cached across
+// `kfrc-rustc-server` requests keyed by `(blob.as_ptr(), blob.len())`.
+// Contains ZERO `Symbol`s and ZERO `CrateNum`s — 100% safe to share via `Arc`.
+struct PredecodedTables {
+    trait_impls: FxIndexMap<(u32, DefIndex), LazyArray<(DefIndex, Option<SimplifiedType>)>>,
+    def_path_hash_map: DefPathHashMapRef<'static>,
+    interpret_alloc_offsets: Box<[u64]>,
+}
+
+// SAFETY: `DefPathHashMapRef<'static>` is backed by an immutable `OwnedSlice` (`Arc<dyn Send+Sync>`),
+// and `FxIndexMap`/`Box<[u64]>` contain only plain integers and `LazyArray` byte offsets.
+unsafe impl Send for PredecodedTables {}
+unsafe impl Sync for PredecodedTables {}
+
+fn get_or_build_predecoded_tables(blob: &MetadataBlob, root: &CrateRoot) -> Arc<PredecodedTables> {
+    let server_active = std::env::var_os("KFRC_SERVER_ACTIVE").is_some();
+    let cache_key = (blob.as_ptr() as usize, blob.len());
+
+    if server_active {
+        static CACHE: OnceLock<
+            rustc_data_structures::sync::RwLock<FxHashMap<(usize, usize), Arc<PredecodedTables>>>,
+        > = OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            rustc_data_structures::sync::RwLock::new(FxHashMap::default())
+        });
+        if let Some(hit) = cache.read().get(&cache_key) {
+            return Arc::clone(hit);
+        }
+        let tables = Arc::new(build_predecoded_tables(blob, root));
+        cache.write().insert(cache_key, Arc::clone(&tables));
+        return tables;
+    }
+
+    Arc::new(build_predecoded_tables(blob, root))
+}
+
+fn build_predecoded_tables(blob: &MetadataBlob, root: &CrateRoot) -> PredecodedTables {
+    let trait_impls = root
+        .impls
+        .decode(blob)
+        .map(|trait_impls| (trait_impls.trait_id, trait_impls.impls))
+        .collect();
+    let interpret_alloc_offsets: Box<[u64]> = root.interpret_alloc_index.decode(blob).collect();
+    let def_path_hash_map = root.def_path_hash_map.decode(blob);
+    PredecodedTables { trait_impls, def_path_hash_map, interpret_alloc_offsets }
 }

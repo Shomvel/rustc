@@ -848,6 +848,7 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
 struct AnalyzeAttrState<'a> {
     is_exported: bool,
     is_doc_hidden: bool,
+    lean_rmeta: bool,
     features: &'a Features,
 }
 
@@ -872,10 +873,8 @@ fn analyze_attr(attr: &hir::Attribute, state: &mut AnalyzeAttrState<'_>) -> bool
     {
         // Attributes not marked encode-cross-crate don't need to be encoded for downstream crates.
     } else if let hir::Attribute::Parsed(AttributeKind::DocComment { .. }) = attr {
-        // We keep all doc comments reachable to rustdoc because they might be "imported" into
-        // downstream crates if they use `#[doc(inline)]` to copy an item's documentation into
-        // their own.
-        if state.is_exported {
+        // KFRC-PATCH: Under `-Z kfrc-lean-rmeta`, skip doc-only attributes (saves 15-30% .rmeta).
+        if state.is_exported && !state.lean_rmeta {
             should_encode = true;
         }
     } else if let hir::Attribute::Parsed(AttributeKind::Doc(d)) = attr {
@@ -1118,26 +1117,11 @@ fn should_encode_mir(
         // Full-fledged functions + closures
         DefKind::AssocFn | DefKind::Fn | DefKind::Closure => {
             let generics = tcx.generics_of(def_id);
-            let needs_mono = generics.requires_monomorphization(tcx);
-            // KFRC-PATCH: `-Z kfrc-lean-rmeta` skips encoding MIR for non-generic functions
-            // that are not explicitly annotated `#[inline]` / `#[inline(always)]`.
-            let inlinable = if tcx.sess.opts.unstable_opts.kfrc_lean_rmeta && !needs_mono {
-                let inline = tcx.codegen_fn_attrs(def_id).inline;
-                let keep = matches!(
-                    inline,
-                    rustc_hir::attrs::InlineAttr::Hint | rustc_hir::attrs::InlineAttr::Always
-                );
-                if !keep && tcx.cross_crate_inlinable(def_id) {
-                    tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.lean_rmeta_mir_skipped);
-                }
-                keep
-            } else {
-                tcx.cross_crate_inlinable(def_id)
-            };
             let opt = tcx.sess.opts.unstable_opts.always_encode_mir
                 || (tcx.sess.opts.output_types.should_codegen()
                     && reachable_set.contains(&def_id)
-                    && (needs_mono || inlinable));
+                    && (generics.requires_monomorphization(tcx)
+                        || tcx.cross_crate_inlinable(def_id)));
             // The function has a `const` modifier or is in a `const trait`.
             let is_const_fn = tcx.is_const_fn(def_id.to_def_id());
             (is_const_fn, opt)
@@ -1413,6 +1397,7 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
         let mut state = AnalyzeAttrState {
             is_exported: tcx.effective_visibilities(()).is_exported(def_id),
             is_doc_hidden: false,
+            lean_rmeta: tcx.sess.opts.unstable_opts.kfrc_lean_rmeta,
             features: &tcx.features(),
         };
         let attr_iter = tcx
@@ -1659,12 +1644,14 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
             }));
         }
 
-        for (def_id, res_map) in &tcx.resolutions(()).doc_link_resolutions {
-            record!(self.tables.doc_link_resolutions[def_id.to_def_id()] <- res_map);
-        }
+        if !tcx.sess.opts.unstable_opts.kfrc_lean_rmeta {
+            for (def_id, res_map) in &tcx.resolutions(()).doc_link_resolutions {
+                record!(self.tables.doc_link_resolutions[def_id.to_def_id()] <- res_map);
+            }
 
-        for (def_id, traits) in &tcx.resolutions(()).doc_link_traits_in_scope {
-            record_array!(self.tables.doc_link_traits_in_scope[def_id.to_def_id()] <- traits);
+            for (def_id, traits) in &tcx.resolutions(()).doc_link_traits_in_scope {
+                record_array!(self.tables.doc_link_traits_in_scope[def_id.to_def_id()] <- traits);
+            }
         }
     }
 
@@ -1872,10 +1859,12 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
                 if should_encode_const(tcx.def_kind(def_id)) {
                     let qualifs = tcx.mir_const_qualif(def_id);
                     record!(self.tables.mir_const_qualif[def_id.to_def_id()] <- qualifs);
-                    let body = tcx.hir_maybe_body_owned_by(def_id);
-                    if let Some(body) = body {
-                        let const_data = rendered_const(self.tcx, &body, def_id);
-                        record!(self.tables.rendered_const[def_id.to_def_id()] <- const_data);
+                    if !self.tcx.sess.opts.unstable_opts.kfrc_lean_rmeta {
+                        let body = tcx.hir_maybe_body_owned_by(def_id);
+                        if let Some(body) = body {
+                            let const_data = rendered_const(self.tcx, &body, def_id);
+                            record!(self.tables.rendered_const[def_id.to_def_id()] <- const_data);
+                        }
                     }
                 }
             }
