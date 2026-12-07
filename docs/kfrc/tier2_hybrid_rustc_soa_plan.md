@@ -72,23 +72,33 @@ flowchart TD
 **现有瓶颈**：`rustc_parse` 在每个 crate 内单线程递归解析 `mod foo;`，分配海量 `P<ast::Expr>`、`ThinVec`、`TokenTree` 克隆，且 `rustc_ast_lowering` 需要完整复制整棵树生成 HIR，随后 `rustc_mir_build` 再复制一次生成 THIR。
 
 **改造方案**：
-1. **预扫描模块拓扑 + 全文件并行 Lex/Parse**：
-   - 主线程 0.5 ms 内只扫 `mod xxx;` 声明与 `#[path]`（无复杂宏生成 `mod` 时 99% 静态可解；遇宏生成 `mod` 动态补扫），将 crate 内全部 `.rs` 文件丢入 Rayon 线程池并行词法与语法分析。
-   - **SIMD Lexer（NEON / AVX2）**：按 16/32 字节块批量识别空白、标识符、数字、字符串与分隔符，输出紧凑 `Token { kind: u8, flags: u8, len: u16, offset: u32 }`（**8 字节/token**，连续数组无堆分配）。
-2. **Flat-AST/HIR（SoA `u32` 索引树）**：
+1. **借鉴 `rust-analyzer` `ItemTree` + “借壳换芯”并行 Lex/Parse**：
+   - **两级解析解耦（`ItemTree` 模式）**：主线程 0.5 ms 内只扫顶层 `mod`/`use`/`struct`/`fn` 骨架并**按括号深度直接跳过所有 `{ ... }` 函数体**生成 `ItemTree`（微秒级确定模块拓扑与跨文件声明；仅当遇到项级宏生成 `mod`/`item` 时局部补扫），随后将全 crate 的文件与函数体彻底打散投入 Rayon 线程池并行解析。
+   - **语法解析器“借壳换芯”**：直接复用 `ra_ap_parser`（完整覆盖 Rust 2021/2024 语法边角料）的状态机与文法规则，但**彻底扔掉面向 IDE 的 `rowan` 红绿树后端**，将其事件流直连扁平 `Flat-HIR-SoA` Sink，省去从零手写全量 Rust 解析器的数月工期。
+   - **Oxc 级 SIMD Lexer**：在仓库现有 `rustc_lexer` 基础上，引入 **Oxc 256 字节分发表（`[fn(&mut Lexer); 256]`）**消除大 `match` 分支预测失败，配合 NEON/AVX2 批量跳过空白、注释与字符串，输出紧凑 `Token { kind: u8, flags: u8, len: u16, offset: u32 }`（**8 字节/token**）。
+2. **Zig `MultiArrayList` 热冷分离 + `oxc_allocator` 零 `Drop` Arena**：
+   - 线程局部采用 **`oxc_allocator`（基于 `bumpalo`）单向 Bump Arena**，所有节点无 `Drop` 析构链，编译结束整块归零释放。
+   - 借鉴 **Zig `MultiArrayList`** 做严格热冷分离与尺寸红线（编译期 `const { assert!(size_of::<FlatExprHot>() <= 16) }`）：
    ```rust
+   // 热数组：连续存储，一条 64B cache line 装 4 个节点，绝不混入 Span/文档/属性
    #[repr(C)]
-   pub struct FlatExpr {
+   pub struct FlatExprHot {
        pub kind: ExprTag,        // u8
        pub flags: u8,            // const / unsafe / has_attr
        pub extra_len: u16,       // 子节点数量
-       pub span_lo: u32,         // 相对文件起始偏移
        pub data_a: u32,          // 左操作数 ExprId / 字面量池下标 / 路径 ID
        pub data_b: u32,          // 右操作数 ExprId / extra_pool 起始下标
-   } // 严格 16 字节，一条 64B cache line 放 4 个 Expr 节点
+       pub _pad_or_ty: u32,      // 可原地回填 CompactTyId(u32)
+   } // 严格 16 字节
+
+   // 冷数组：仅报错与 debuginfo 阶段按 ExprId 下标访问，正常热路径零缓存污染
+   pub struct FlatExprCold {
+       pub span_lo: u32,
+       pub span_len: u32,
+       pub attr_range: (u32, u16),
+   }
    ```
-   - 所有子节点切片存入单一 `Vec<u32>`（`extra_pool`），彻底消除 `Box` / `ThinVec` / Arena 碎片。
-   - **桥接 `rustc` 的零破坏策略**：新建 `rustc_kfrc_frontend` crate，初期通过薄适配器将 `FlatHir` 按需物化或直接向 `rustc_hir_typeck` 提供 `ExprView` trait，逐步把 `rustc_hir_typeck` 内部从 `&hir::Expr` 切换为 `ExprId(u32)`。
+   - 所有子节点切片存入单一 `Vec<u32>`（`extra_pool`），彻底消除 `Box` / `ThinVec` / Arena 碎片；通过薄适配器向 `rustc_hir_typeck` 提供 `ExprView`，逐步将内部从 `&hir::Expr` 切换为 `ExprId(u32)`。
 
 ---
 
@@ -140,16 +150,18 @@ flowchart TD
 **现有瓶颈**：当前 `kfrc-server` 虽然缓存了字节流和 `PredecodedTables`，但每个 crate 仍要重新构造 19 个 `std` `CrateMetadata`、重新注册全部 `CrateNum`，编译完又要将本 crate 全量编码为 `.rmeta` 并写磁盘，下游 crate 再从磁盘读回解码。
 
 **改造方案**：
-1. **进程级不可变 `StdSnapshot`（跨请求零重建）**：
-   - `kfrc-server` 启动时一次加载并解码 `core`/`alloc`/`std`/`compiler_builtins` 等 19 个 sysroot crate，构建只读共享结构：
-     - 预建 `Arc<Vec<Arc<CrateMetadata>>>`（剥离所有 per-session 可变字段，把 session 相关的 `cnum` 映射固定为 `CrateNum(1..=19)` 规范编号）。
+1. **借鉴 Go Unified IR：索引化按需解码的常驻 `StdSnapshot`**：
+   - `kfrc-server` 启动时一次加载 `core`/`alloc`/`std`/`compiler_builtins` 等 19 个 sysroot crate，按 **Go Unified IR** 思路构建带扁平偏移索引且**自包含传递类型闭包**的只读快照：
+     - 预建 `Arc<Vec<Arc<CrateMetadata>>>`（剥离 per-session 可变字段，固定 `CrateNum(1..=19)` 规范编号），并只按需解码实际被引用的外部符号，跳过 95% 未引用项。
      - 预建 `StdTraitImplIndex`、`StdLangItems`、`StdLayoutCache`。
    - 后续每次编译直接 `Arc::clone` 挂入 `CStore`，**`load_metadata` 阶段耗时归零（< 0.2 ms）**。
-2. **深化 Pillar 13：`WorkspaceCtxt` 内存级跨 Crate 传递**：
+2. **借鉴 Swift Explicit Modules + 深化 Pillar 13：接口/实现严格隔离的 `WorkspaceCtxt`**：
    - 新增 `--kfrc-workspace-batch <plan.json>` 模式（一次请求提交整个 Cargo 依赖图）：
-     - 上游 crate 在 `coherence_checking` 与 Item 签名收集完成后，直接把 `Arc<InMemCrateExport>`（包含 `DefTable`、`CompactTyPool`、导出签名、inline/generic MIR 句柄）注册到进程内 `WorkspaceMemoryGraph`，**不生成磁盘 `.rmeta`**。
-     - 下游 crate 立即在内存中以 `CrateNum` 只读引用上游的 `InMemCrateExport`，实现**签名级流水线并发**（上游做 borrowck/codegen 的同时，下游已开始 parse/resolve/typeck）。
+     - 严格区分**接口视图（`InterfaceView`）**与**函数体实现**：上游 crate 在 `ItemTree` + Item 签名与 `coherence_checking` 冻结后，直接把只读 `Arc<InMemCrateExport>`（`DefTable`、`CompactTyPool`、导出签名、inline/generic MIR 句柄）注册到进程内 `WorkspaceMemoryGraph`，**不生成磁盘 `.rmeta`**。
+     - 下游 crate 立即在内存中以 `CrateNum` 只读引用上游 `InMemCrateExport`，实现**签名级流水线并发**（上游做 borrowck/codegen 的同时，下游已开始 parse/resolve/typeck；且上游仅修改非 inline 函数体时对下游零重编影响）。
    - 仅当外部工具明确要求落盘产物时，在后台异步线程按需刷出 `.rmeta` / `.rlib`。
+3. **借鉴 Go / Oxc：后台线程异步析构 `GlobalCtxt`**：
+   - 我们在 Wave 1/2 剖析中已实测同步 `drop(GlobalCtxt)` 跨 10 crate 消耗 **~50 ms**；编译完成并交付结果后，将整个 `GlobalCtxt` Arena 所有权移交独立后台回收线程异步释放（一次性 CLI 模式甚至可直接交由 OS 进程回收），关键路径析构延迟降为 **0 ms**。
 
 ---
 
@@ -167,10 +179,28 @@ flowchart TD
      - 用 `SmallBitSet(u64)` 同时跟踪 `init_mask`（已初始化）、`moved_mask`（已 move）、`active_mut_mask`（当前活跃独占借用）；
      - 约束：返回类型不借用局部栈变量、无跨循环块生命周期合并、无高阶闭包捕获；任何违反立即无副作用回退 NLL。
    - 同步向 `tcx.kfrc_dod.borrowck_facts` 发射完整 Pillar 3 `BorrowckSemanticFacts`（`AliasDomainTag` / `ValueFactCompact` / `deref_arg_bytes`）。
-3. **直连 `kfrc-cfg` + `kfrc-object`（替代 LLVM）**：
+3. **直连 `kfrc-cfg` + `kfrc-object`（融入 Go GCShape 与 Swift SIL 实践）**：
    - 将 `kfrc-cfg-backend/crates/rustc_codegen_kfrc/src/dod_bridge.rs` 从仅传提示升级为 **SoA-MIR 直接降级到 `kfrc-cfg` IR**（消除中间 `rustc_codegen_ssa` 抽象适配层开销）。
-   - 启用 Pillar 1（Lazy Mono，延迟泛型实例化）+ Pillar 4（同形泛型擦除，减少 20–35% 重复代码生成）+ Pillar 6（`-C panic=abort` 下彻底消除 unwind cleanup 块）。
-   - 后台异步回收 `GlobalCtxt` Arena（编译完成立即返回客户端，内存释放不计入关键路径）。
+   - **借鉴 Go GCShape Stenciling（分级泛型擦除）**：在 `-O0` 开发构建中将 Pillar 4（同形泛型擦除）激进拓展至所有指针/引用/等宽布局类型（如 `Vec<*const T>`、`Option<&T>` 共享一份机器码），直接削减 **30%–50%** 单态化与代码生成函数数；在 `-O2` 发布构建中仅保留零成本无损擦除，严守 Rust 零成本抽象承诺。
+   - **借鉴 Swift SIL 高阶语义优化**：在 MIR → `kfrc-cfg` 边界持续强化 Pillar 1（Lazy Mono）、Pillar 5（Semantic Ops 边界消除）、Pillar 6（`-C panic=abort` 零 unwind 块）与 Pillar 7（封闭世界 CHA 去虚化），把所有高级类型与所有权事实在前端直接消解完毕。
+
+---
+
+## 3.5 外部编译器最佳实践吸收矩阵与 Rust 语义红线
+
+| 借鉴来源 | 吸收机制 | 在 Tier 2 中的落地点 |
+| :--- | :--- | :--- |
+| **Oxc** | 256B 分发表 Lexer + `oxc_allocator` 零 `Drop` Arena + `size_of <= 16B` 红线 | 子系统 A（`rustc_kfrc_frontend`） |
+| **`rust-analyzer`** | `ItemTree` 跳过 `{ ... }` 函数体 + `ra_ap_parser` 借壳换芯（弃 `rowan`） | 子系统 A/B（大幅缩短 M3/M4 工期） |
+| **Zig** | `MultiArrayList` 热冷数组分离（`Span` 剥离出热路径） | 子系统 A（`FlatExprHot` / `FlatExprCold`） |
+| **Go** | Unified IR 索引按需解码 + GCShape 同形擦除 + 后台/退出零同步析构 | 子系统 D/E（`StdSnapshot` / Pillar 4 / 异步 Drop） |
+| **Swift** | Explicit Modules 接口/实现隔离 + SIL 高阶语义事实直传 | 子系统 D/E（`WorkspaceCtxt` / Pillar 5 & 7） |
+
+> [!WARNING]
+> **绝不能盲目照搬的 3 条 Rust 语义红线**：
+> 1. **禁止照搬 Zig 的纯声明级惰性 Sema**：Rust 规范要求未被调用的私有函数也必须执行完整 typeck/borrowck 并报错；惰性只允许用于**单态化与代码生成（Pillar 1）**以及语义等价的纯字面量常量表合成。
+> 2. **禁止照搬 Go 的无宏单遍解析**：Rust 允许宏生成新 `mod`/`impl`；必须走 **95% 无宏静态并行快路径 + 5% 含宏模块动态补扫**。
+> 3. **禁止在 `-O2` 照搬 Swift 默认全动态 Witness Table**：激进形状擦除仅限 `-O0` 与等布局零成本场景，`-O2` 热路径保持完整单态化内联。
 
 ---
 

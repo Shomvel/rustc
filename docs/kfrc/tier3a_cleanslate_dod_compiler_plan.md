@@ -90,45 +90,47 @@ sequenceDiagram
 
 ## 3. 七大核心模块数据结构与技术蓝图
 
-### 模块 1：Workspace-First 模型与零解析 `StdImage`
+### 模块 1：Workspace-First 模型与零解析 `StdImage`（吸收 Go Unified IR & Swift Explicit Modules）
 
 彻底抛弃“每个 crate 启动一个 `rustc` 进程 + 解码 19 个 `.rmeta`”的模式：
-- **`StdImage.kfrc` 二进制快照**：
-  - 安装工具链时一次性把 `core`/`alloc`/`std` 编译为**内存页对齐的只读扁平二进制文件**（类似 C++ PCH / Swift Binary Module，但内部全用相对偏移 `u32` 而非指针）。
-  - 编译启动时直接 `mmap(PROT_READ, MAP_PRIVATE)`，内部数组直接强转为 `&[DefHeader]`、`&[TypeNode]`、`&[TraitImplEntry]`，**0 反序列化、0 堆分配、启动 < 0.2 ms**。
-- **全局统一 `DefId(u32)` 编码**：
-  - `[crate_id: 10 bits | item_idx: 22 bits]`（支持单 workspace 最多 1024 crate、每 crate 400 万 item），彻底消除 `CrateNum + DefIndex` 查表映射。
+- **`StdImage.kfrc` 索引化自包含二进制快照**：
+  - 安装工具链时一次性把 `core`/`alloc`/`std` 编译为**内存页对齐的只读扁平二进制文件**（内部全用相对偏移 `u32` 而非指针），并吸收 **Go Unified IR** 设计：文件头携带扁平符号偏移索引表，每条导出定义**自包含其传递依赖的类型闭包**。
+  - 编译启动时直接 `mmap(PROT_READ, MAP_PRIVATE)`，内部数组直接强转为 `&[DefHeader]`、`&[TypeNode]`、`&[TraitImplEntry]`；未被引用的 95% `std` 符号**连内存页都不触碰（0 page fault、0 反序列化、启动 < 0.2 ms）**。
+- **借鉴 Swift Explicit Modules 的接口/实现边界 + 全局统一 `DefId(u32)`**：
+  - `[crate_id: 10 bits | item_idx: 22 bits]`（支持单 workspace 最多 1024 crate、每 crate 400 万 item），彻底消除 `CrateNum + DefIndex` 查表映射；每个 crate 严格区分只读 `InterfaceView`（签名/布局/Trait 约束）与 `BodySlab`（函数体实现），实现零阻塞跨 crate 流水线。
 
 ---
 
-### 模块 2：SIMD Lexer + 单遍直出 `Flat-HIR-SoA`
+### 模块 2：SIMD Lexer + 单遍直出 `Flat-HIR-SoA`（吸收 Oxc / Zig `ZIR` / `rust-analyzer`）
 
 不做“先建完整 CST/AST 再 Lower 到 HIR”的双倍分配：
-- **Token 流与表达式直降**：
-  - NEON (`aarch64`) / AVX2 (`x86_64`) 按向量宽度批量分类字符，输出紧凑 8B `Token` 数组。
-  - 递归下降 + Pratt 运算符优先级解析器直接写入 `FlatHirSlab`：
-    - 语法糖（`for`、`while let`、`?` 运算符、`if let`）在解析或紧随其后的线性一遍中直接展开为规范 HIR 节点，**省去整整一层 AST 内存分配和遍历**。
-- **确定性内存布局（全部 16B 对齐）**：
-  - `nodes_tag: Vec<u8>`（热遍历只扫 tag 数组时 L1 命中率极高）
-  - `nodes_data: Vec<[u32; 3]>`（12B 载荷）
-  - `nodes_span: Vec<u64>`（冷数据分离！**仅报错和 debuginfo 时才碰 `nodes_span`，正常编译路径零缓存污染**）
+- **Oxc 级 Lexer + `ra_ap_parser` 借壳换芯 + `ItemTree` 两级解耦**：
+  - Lexer 采用 **Oxc 256 字节分发表（`[fn(&mut Lexer); 256]`）+ NEON/AVX2 向量扫描**，输出紧凑 8B `Token` 数组。
+  - 初期直接复用 **`rust-analyzer` (`ra_ap_parser`) 完整 Rust 2021/2024 语法状态机**，但**彻底抛弃面向 IDE 的 `rowan` 红绿树**，把语法事件流直接写入无指针 `FlatHirSlab`（省去 4–6 个月从零踩坑全量 Rust 语法）。
+  - 借鉴 **`rust-analyzer` `ItemTree`**：先线性扫括号跳过所有 `{ ... }` 函数体产出顶层声明骨架，随即把全部函数体打散给 8–12 个核并行解析与降级（语法糖 `for`/`while let`/`?`/`if let` 在解析期线性直降，省去整层 AST 分配）。
+- **借鉴 Zig `MultiArrayList` 热冷分离 + `ZIR` 文件级独立性 + `oxc_allocator` 零 `Drop`**：
+  - 每个文件完全无跨文件上下文依赖地并行产出紧凑 **`FileHirBlob`**（类似 Zig `ZIR`），文件级天然可并行、可增量复用。
+  - 所有节点放入线程局部 **`oxc_allocator` 单向 Bump Arena**（0 逐节点 `Drop`，后台整块归零回收），并通过编译期静态断言死守 **≤ 16B 节点红线**：
+    - `nodes_tag: Vec<u8>`（热遍历只扫 tag 数组时 L1 命中率极高）
+    - `nodes_data: Vec<[u32; 3]>`（12B 热载荷）
+    - `nodes_span: Vec<u64>`（冷数据彻底分离！**仅报错和 debuginfo 时才碰 `nodes_span`，正常编译路径零缓存污染**）
 - **宏系统分层**：
   - 95% 场景（标准 `#[derive]` + `macro_rules!`）在内置字节码 VM 内并行执行，零进程切换；
   - 5% 自定义 proc-macro 通过持久化共享内存 RingBuffer 与长驻 proc-macro worker 通信（同一 workspace 内多个 crate 共享已加载 proc-macro 实例）。
 
 ---
 
-### 模块 3：DOD Trait Solver 与扁平 Coherence 引擎
+### 模块 3：DOD Trait Solver 与统一 `InternPool`（吸收 Zig `InternPool` & 规避 Swift 推断陷阱）
 
 这是 Rust 编译器最难也是最决定正确性与上限的核心：
 - **遵循官方新一代 Trait Solver 规范（`rustc_next_trait_solver` 算法语义）**，但在数据表示上彻底 DOD 化：
-  1. **`TyId(u32)` 紧致驻留池**（沿用并深化当前 `rustc_kfrc_dod::compact_ty`）：
-     - 基础标量（`bool`/`u8..u128`/`i8..i128`/`char`/`()`/`!`）硬编码为保留 ID `0..31`，**0 次查表**。
-     - 每条类型记录定长 16 字节，内嵌 `TypeFlags` 位掩码（`IS_COPY | IS_FREEZE | HAS_REGION | HAS_PARAM | HAS_INFER | NEEDS_DROP`），`type_is_copy` / `has_regions` 变为 **1 条位测试指令（0.3 ns）**。
+  1. **借鉴 Zig `InternPool`：类型 + CTFE 常量统一 `u32` 驻留池**（沿用并深化当前 `rustc_kfrc_dod::compact_ty`）：
+     - 打破 `rustc` 中 `Ty<'tcx>` 与 `ConstValue`/`Allocation` 分离的割裂设计，将所有规范化类型、泛型实参列表与编译期常量聚合值合入单一全局 `InternPool`，统一以 `InternId(u32)` 标识——类型判等、常量判等、泛型实例键比对全部退化为 **1 条 `u32 == u32` 指令**。
+     - 基础标量（`bool`/`u8..u128`/`i8..i128`/`char`/`()`/`!`）硬编码为保留 ID `0..31`，**0 次查表**；每条记录定长 16 字节并内嵌 `TypeFlags` 位掩码（`IS_COPY | IS_FREEZE | HAS_REGION | HAS_PARAM | HAS_INFER | NEEDS_DROP`），`type_is_copy` / `has_regions` 变为 **1 条位测试指令（0.3 ns）**。
   2. **倒排位图 Impl 索引**：
      - 所有 `impl Trait for SelfTy` 按 `(TraitId, HeadTypeTag)` 组织为紧凑连续切片，附带 64-bit 布隆签名快速过滤不匹配的泛型参数，把 trait 候选枚举从哈希表扫描变成连续小切片线性扫。
-  3. **线程局部求解栈（无全局锁）**：
-     - 函数体级类型推断与 trait 求解完全在 worker 线程局部 `BumpArena` 内运行；只读查全局 `TraitImplIndex` 和 `DefSlab`，函数间 **0 锁竞争**。
+  3. **规避 Swift 双向表达式推断爆炸教训 + 线程局部求解栈**：
+     - 严格坚持 **Canonicalization（规范化子目标）+ 有界缓存 + 线程局部 `BumpArena` 求解栈**，杜绝 Swift 式无界双向重载约束链导致的指数级编译退化；只读查全局 `TraitImplIndex` 与 `DefSlab`，函数间 **0 锁竞争**。
   4. **Coherence 增量分桶**：
      - 只对本 workspace 新增的 `(TraitId, LocalType)` 桶做重叠检测；`std` 内部 impl 之间在构建 `StdImage` 时已证明无重叠，编译用户代码时直接跳过。
 
@@ -152,32 +154,54 @@ sequenceDiagram
 **核心原则：消除“前端 MIR → 后端 IR”的翻译税**。
 - **SoA-MIR 直接作为后端输入**：
   - `Typed-SoA-MIR` 的每个函数就是连续的 `InstTag[]` + `InstOp[]` + `BlockOffset[]` 数组，且已自带精确的 `Layout(size, align, niche)` 和 `BorrowckSemanticFacts`。
-- **路径 1：极速 `-O0` 引擎（TPDE / Copy-and-Patch 单遍发射器）**：
+- **路径 1：极速 `-O0` 引擎（TPDE / Copy-and-Patch 单遍发射器 + Go GCShape 同形擦除）**：
   - 面向日常 `cargo test` / `cargo run` / `cargo build` 调试循环：
-  - 跳过全局 SSA 重建、跳过图着色寄存器分配，直接按 RPO 顺序单遍扫描 `Typed-SoA-MIR` → 线性扫描/固定寄存器模板发射 ARM64 / x86-64 机器码字节流，单核吞吐 **150–300 MB/s**（50K LOC 8 核仅 **3.5–6 ms**）。
-- **路径 2：高性能 `-O2` 引擎（深度复用 `kfrc-cfg`）**：
-  - 面向发布构建与性能测试：直接由现有 `kfrc-cfg` 接管，零拷贝消费全部 8 大 Co-Design 支柱（Pillar 1 延迟单态化、Pillar 2 内部 ABI 无 sret 宽返回、Pillar 3 Borrowck 别名与值域事实、Pillar 4 同形泛型擦除、Pillar 5 语义化边界消除、Pillar 6 零 unwind 块、Pillar 7 封闭世界去虚化）。
+  - 吸收 **Go GCShape Stenciling** 与 Pillar 4，在 `-O0` 下对所有指针/引用/等宽布局泛型共享单份机器码（减少 **30%–50%** 发射函数数）；
+  - 跳过全局 SSA 重建与图着色寄存器分配，直接按 RPO 顺序单遍扫描 `Typed-SoA-MIR` → 线性扫描/固定寄存器模板发射 ARM64 / x86-64 机器码字节流，单核吞吐 **150–300 MB/s**（50K LOC 8 核仅 **3.5–6 ms**）。
+- **路径 2：高性能 `-O2` 引擎（深度复用 `kfrc-cfg` + Swift SIL 高阶语义事实）**：
+  - 面向发布构建与性能测试：沿用 **Swift SIL** 思路，在保留完整高级类型/所有权语义的 SoA-MIR 层直接将全部 8 大 Co-Design 支柱（Pillar 1 延迟单态化、Pillar 2 内部 ABI 无 sret 宽返回、Pillar 3 Borrowck 别名与值域事实、Pillar 4 无损零成本形状擦除、Pillar 5 语义化边界消除、Pillar 6 零 unwind 块、Pillar 7 封闭世界去虚化）零拷贝注入 `kfrc-cfg`。
 
 ---
 
-### 模块 6：Crate 级 + 函数级混合工作窃取调度器
+### 模块 6：Crate 级 + 函数级混合工作窃取调度器 & 零同步析构
 
 打破 Cargo“必须等上游 crate 完整编译并产出 `.rlib` 后，下游 crate 才能启动”的串行瀑布：
 - **三类细粒度任务共存于同一全局工作窃取队列**：
-  1. `ParseAndSigTask(CrateId, FileId)`（最高优先级：尽快解锁所有下游 crate！）
+  1. `ParseAndSigTask(CrateId, FileId)`（最高优先级：基于 `ItemTree` 尽快冻结接口并解锁所有下游 crate！）
   2. `CheckFnTask(CrateId, FnId)`（签名就绪后全 workspace 所有 crate 的函数体打散并行 typeck + borrowck）
   3. `CodegenFnTask(MonoItemId)`（每个函数 borrowck 通过后**立刻入队代码生成**，无需等待同 crate 其他函数！）
+- **零同步内存回收（吸收 Go / Oxc）**：
+  - 一次性 CLI 进程退出时直接由 OS 回收全部 `BumpArena`（0 `drop` 成本）；常驻 daemon 模式下产出可执行文件后立刻返回客户端，由后台线程异步整块归还 Arena 页。
 - **效果**：即使在深链式依赖图（`A → B → C → D`）下，12 核利用率也能维持在 **85%+**，把 Amdahl 串行尾延迟压到极致。
 
 ---
 
-### 模块 7：内存直出对象与并行链接器（跳过 `.rlib` 与 `ar`）
+### 模块 7：内存直出对象、并行链接器与 Zig 式原地修补
 
 - 每个 `CodegenFnTask` 直接把机器码、只读常量段和重定位表写入线程局部缓冲切片，**不生成中间 `.o` 和 `.rlib` 归档文件**。
 - 复用并扩展现有 `kfrc-object` crate，参考 `wild` / `mold` 设计实现**两阶段并行链接**：
   - Pass 1：并行汇总符号表与段大小，计算最终虚拟地址布局；
   - Pass 2：主线程 `mmap` 输出二进制文件，多线程并行将各函数机器码与重定位补丁直接写入最终目标文件偏移。
-- 50K LOC 产物的链接耗时从传统 `ar + ld` 的 80–150 ms 压至 **2–4 ms**。
+- **Phase 5 热增量延伸（吸收 Zig 原地二进制修补）**：在开发构建中为每个函数代码段预留轻量对齐 padding 槽位，修改单个函数体时由 `kfrc-rs` daemon 直接原地覆写目标二进制对应偏移与跳转表，使增量 edit-run 闭环进一步压缩至 **2–15 ms（200×–1000×）**。
+- 50K LOC 冷编译产物的链接耗时从传统 `ar + ld` 的 80–150 ms 压至 **2–4 ms**。
+
+---
+
+## 3.5 外部编译器最佳实践吸收矩阵与 Rust 语义边界
+
+| 借鉴来源 | 吸收的核心设计 | 在 `kfrc-rs` 中的落地点 |
+| :--- | :--- | :--- |
+| **Zig** | `MultiArrayList` 热冷分离、`ZIR` 文件独立字节码、统一 `InternPool`、原地二进制修补 | 模块 2 / 模块 3 / 模块 7 |
+| **Go** | Unified IR 索引化自包含按需解码、GCShape 同形泛型擦除、进程退出/后台零同步析构 | 模块 1 / 模块 5 / 模块 6 |
+| **Swift** | Explicit Modules 接口/实现边界、SIL 高阶语义优化；**规避**无界双向推断退化 | 模块 1 / 模块 3 / 模块 5 |
+| **Oxc** | 256B 分发表 SIMD Lexer、`oxc_allocator` 零 `Drop` Arena、静态 `size_of <= 16B` 红线 | 模块 2 / 模块 6 |
+| **`rust-analyzer`** | `ItemTree` 跳过 `{ ... }` 函数体 + 复用 `ra_ap_parser` 文法直出 `Flat-HIR-SoA` | 模块 2 / 模块 6 |
+
+> [!CAUTION]
+> **Rust 语义不可妥协的 3 条边界**：
+> 1. **检查不可惰性（区别于 Zig）**：哪怕私有函数从未被调用，也必须运行完整 Typeck + Borrowck 报告编译错误；惰性仅用于**单态化与代码生成**。
+> 2. **宏展开可改写作用域（区别于 Go）**：必须保留 `macro_rules!` 字节码 VM 与 proc-macro 沙箱，采用“无宏模块全并行 + 含宏模块局部固定点补扫”。
+> 3. **`-O2` 零成本抽象不可妥协（区别于 Swift）**：`-O0` 允许激进 GCShape 擦除换取极速构建，`-O2` 热路径坚持完整单态化内联。
 
 ---
 
