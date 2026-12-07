@@ -199,7 +199,7 @@ pub fn utf8_error<E: EmissionGuarantee>(
 
 /// Given a session and a `source_file`, return a parser. Returns any buffered errors from lexing
 /// the initial token stream.
-fn new_parser_from_source_file(
+pub fn new_parser_from_source_file(
     psess: &ParseSess,
     source_file: Arc<SourceFile>,
     strip_tokens: StripTokens,

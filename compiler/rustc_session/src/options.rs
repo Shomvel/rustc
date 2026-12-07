@@ -2458,6 +2458,8 @@ options! {
         "print kfrc DOD + Co-Design telemetry summary per crate to stderr (default: no)"),
     kfrc_flat_mono: bool = (false, parse_bool, [TRACKED],
         "collect monomorphized items into a single flat CGU without 16-CGU partitioning (default: no)"),
+    kfrc_inmem_rmeta: bool = (false, parse_bool, [UNTRACKED],
+        "in single-process WorkspaceCtxt mode, skip disk .rmeta serialization and rely on in-memory WorkspaceMemoryGraph (default: no)"),
     kfrc_lazy_mono: bool = (false, parse_bool, [UNTRACKED],
         "enable Pillar 1 demand-driven lazy monomorphization graph classification (default: no)"),
     kfrc_lean_rmeta: bool = (false, parse_bool, [TRACKED],

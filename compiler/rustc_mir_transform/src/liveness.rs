@@ -52,6 +52,15 @@ struct Access {
 
 #[tracing::instrument(level = "debug", skip(tcx), ret)]
 pub(crate) fn check_liveness<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> DenseBitSet<FieldIdx> {
+    // KFRC-PATCH: Wave 3 — `check_liveness` emits only `UNUSED_VARIABLES`/`UNUSED_ASSIGNMENTS`
+    // lints (its return bitset is only consumed recursively by `check_liveness` itself).
+    // Short-circuit completely when `--cap-lints=allow` is active.
+    if tcx.sess.opts.unstable_opts.kfrc_dod
+        && tcx.sess.opts.lint_cap == Some(rustc_session::lint::Level::Allow)
+    {
+        return DenseBitSet::new_empty(0);
+    }
+
     // Don't run on synthetic MIR, as that will ICE trying to access HIR.
     if tcx.is_synthetic_mir(def_id) {
         return DenseBitSet::new_empty(0);

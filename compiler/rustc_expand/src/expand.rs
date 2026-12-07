@@ -1429,6 +1429,16 @@ impl InvocationCollectorNode for Box<ast::Item> {
         let orig_dir_ownership =
             mem::replace(&mut ecx.current_expansion.dir_ownership, dir_ownership);
 
+        // KFRC-PATCH: Wave 3 — Pre-parse sibling external `mod foo;` files in parallel.
+        if let ItemKind::Mod(_, _, ModKind::Loaded(ref mut sub_items, _, _)) = node.kind {
+            crate::module::preparse_sibling_external_mods(
+                ecx.sess,
+                &ecx.current_expansion.module,
+                ecx.current_expansion.dir_ownership,
+                sub_items,
+            );
+        }
+
         let res = Ok(walk_flat_map(node, collector));
 
         collector.cx.current_expansion.dir_ownership = orig_dir_ownership;
@@ -2483,6 +2493,13 @@ impl<'a, 'b> MutVisitor for InvocationCollector<'a, 'b> {
     }
 
     fn visit_crate(&mut self, node: &mut ast::Crate) {
+        // KFRC-PATCH: Wave 3 — Pre-parse top-level sibling external `mod foo;` files in parallel.
+        crate::module::preparse_sibling_external_mods(
+            self.cx.sess,
+            &self.cx.current_expansion.module,
+            self.cx.current_expansion.dir_ownership,
+            &mut node.items,
+        );
         self.visit_node(node)
     }
 

@@ -70,9 +70,85 @@ pub(crate) fn run_server(sock_path: &str) -> ! {
 
         // Handle shutdown control message.
         if args.len() == 1 && args[0] == "__KFRC_SHUTDOWN__" {
+            rustc_interface::util::drain_kfrc_reaper();
             let _ = write_response(&mut stream, 0, "bye");
             let _ = std::fs::remove_file(path);
             std::process::exit(0);
+        }
+
+        // KFRC-PATCH: Wave 3 — Single-process concurrent `WorkspaceCtxt` batch compilation.
+        // Protocol: args = ["__KFRC_WORKSPACE__", crate1_args..., "__KFRC_SEP__", crate2_args..., ...]
+        // Compiles all workspace crates concurrently inside one single address space (1 thread
+        // per crate across N cores, strictly thread-local `SESSION_GLOBALS`, sharing immutable
+        // `std` `CrateMetadataSnapshot` + `PersistentMetadataCache` + `WorkspaceMemoryGraph`
+        // + `InMemoryRmetaRegistry` + background `kfrc-gc-reaper`!).
+        if args.first().map(|s| s.as_str()) == Some("__KFRC_WORKSPACE__") {
+            let mut batches: Vec<Vec<String>> = Vec::new();
+            let mut cur: Vec<String> = Vec::new();
+            for a in args.into_iter().skip(1) {
+                if a == "__KFRC_SEP__" {
+                    if !cur.is_empty() {
+                        batches.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(a);
+                }
+            }
+            if !cur.is_empty() {
+                batches.push(cur);
+            }
+
+            // KFRC-PATCH: Persistent warm workspace worker slots so each slot keeps its
+            // 1T `rustc-ws-slot` Rayon pool + `sync::Registry` warm across batch requests.
+            type WsTask = (Vec<String>, std::sync::mpsc::SyncSender<(i32, f64)>);
+            static WS_WORKERS: std::sync::OnceLock<
+                std::sync::Mutex<Vec<std::sync::mpsc::SyncSender<WsTask>>>,
+            > = std::sync::OnceLock::new();
+            let workers_mtx = WS_WORKERS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+            let mut workers = workers_mtx.lock().unwrap();
+            while workers.len() < batches.len() {
+                let slot_id = workers.len();
+                let (tx, rx) = std::sync::mpsc::sync_channel::<WsTask>(1);
+                let _ = std::thread::Builder::new()
+                    .name(format!("kfrc-ws-{slot_id}"))
+                    .spawn(move || {
+                        rustc_interface::util::set_workspace_concurrent_thread(true);
+                        while let Ok((crate_args, done_tx)) = rx.recv() {
+                            let ct0 = Instant::now();
+                            let mut callbacks = TimePassesCallbacks::default();
+                            let rc = catch_with_exit_code(|| {
+                                run_compiler(&crate_args, &mut callbacks)
+                            });
+                            let cms = ct0.elapsed().as_secs_f64() * 1000.0;
+                            let _ = done_tx.send((rc, cms));
+                        }
+                    });
+                workers.push(tx);
+            }
+
+            let t0 = Instant::now();
+            let mut receivers = Vec::with_capacity(batches.len());
+            for (slot_idx, crate_args) in batches.into_iter().enumerate() {
+                let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+                let _ = workers[slot_idx].send((crate_args, done_tx));
+                receivers.push(done_rx);
+            }
+            let mut results: Vec<(i32, f64)> = Vec::with_capacity(receivers.len());
+            for rx in receivers {
+                results.push(rx.recv().unwrap_or((1, 0.0)));
+            }
+            drop(workers);
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let worst_rc = results.iter().map(|(rc, _)| *rc).find(|&rc| rc != 0).unwrap_or(0);
+            let per_crate: Vec<String> =
+                results.iter().map(|(rc, ms)| format!("{rc}:{ms:.2}")).collect();
+            let msg = format!(
+                "workspace ok crates={} wall_ms={total_ms:.2} per_crate=[{}]",
+                results.len(),
+                per_crate.join(",")
+            );
+            let _ = write_response(&mut stream, worst_rc, &msg);
+            continue;
         }
 
         let prev_cwd = std::env::current_dir().ok();

@@ -2349,6 +2349,13 @@ pub struct EncodedMetadata {
 }
 
 impl EncodedMetadata {
+    /// Empty in-memory metadata placeholder (used when `-Z kfrc-inmem-rmeta` skips disk `.rmeta`
+    /// serialization inside a single-process `WorkspaceCtxt` sharing `WorkspaceMemoryGraph`).
+    #[inline]
+    pub fn empty() -> Self {
+        Self { full_metadata: None, stub_metadata: None, path: None, _temp_dir: None }
+    }
+
     #[inline]
     pub fn from_path(
         path: PathBuf,

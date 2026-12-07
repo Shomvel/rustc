@@ -92,6 +92,119 @@ pub(crate) fn parse_external_mod(
     ParsedExternalMod { items, spans, file_path, dir_path, dir_ownership, had_parse_error }
 }
 
+// KFRC-PATCH: Wave 3 — Parallel external sibling module pre-parser (`mod foo; mod bar; ...`).
+// Resolves paths and loads `SourceFile`s sequentially in deterministic source order (preserving
+// exact `SourceMap` `BytePos` ordering), then runs lexer + `Parser::parse_mod` concurrently
+// across sibling files on worker threads. Any error, cfg/macro attr, or complex inner attr falls
+// back cleanly to sequential `parse_external_mod` with zero semantic or diagnostic difference.
+pub(crate) fn preparse_sibling_external_mods(
+    sess: &Session,
+    module: &ModuleData,
+    dir_ownership: DirOwnership,
+    items: &mut [Box<Item>],
+) {
+    if !sess.opts.unstable_opts.kfrc_dod || !rustc_data_structures::sync::is_dyn_thread_safe() {
+        return;
+    }
+
+    let mut candidates: Vec<(usize, std::sync::Arc<rustc_span::SourceFile>)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let rustc_ast::ItemKind::Mod(_, ident, rustc_ast::ModKind::Unloaded) = &item.kind else {
+            continue;
+        };
+        // Only pre-parse unconditional modules with plain doc/lint attrs (never touch #[cfg] or #[path]).
+        let safe_attrs = item.attrs.iter().all(|a| {
+            a.is_doc_comment()
+                || a.has_name(sym::doc)
+                || a.has_name(sym::allow)
+                || a.has_name(sym::warn)
+        });
+        if !safe_attrs {
+            continue;
+        }
+        let Ok(mp) = mod_file_path(sess, *ident, &item.attrs, &module.dir_path, dir_ownership)
+        else {
+            continue;
+        };
+        if module.file_path_stack.iter().any(|p| p == &mp.file_path) {
+            continue;
+        }
+        // Deterministic sequential `SourceMap::load_file` preserves exact `BytePos` ordering.
+        if let Ok(sf) = sess.source_map().load_file(&mp.file_path) {
+            candidates.push((idx, sf));
+        }
+    }
+
+    if candidates.len() < 2 {
+        return;
+    }
+
+    // Parallel lexing + AST parsing across sibling modules.
+    // SAFETY: `is_dyn_thread_safe()` is verified true above, so all `Lock`/`RwLock` fields
+    // inside `ParseSess` and `SourceMap` use real thread-safe `parking_lot` primitives.
+    struct SyncSourceFile(std::sync::Arc<rustc_span::SourceFile>);
+    unsafe impl Send for SyncSourceFile {}
+    struct SyncParsedMod(Option<(AttrVec, ThinVec<Box<Item>>, ModSpans)>);
+    unsafe impl Send for SyncParsedMod {}
+
+    let psess_addr = &sess.psess as *const ParseSess as usize;
+    let sync_candidates: Vec<(usize, rustc_data_structures::sync::IntoDynSyncSend<SyncSourceFile>)> =
+        candidates
+            .into_iter()
+            .map(|(i, sf)| (i, rustc_data_structures::sync::IntoDynSyncSend(SyncSourceFile(sf))))
+            .collect();
+    let parsed: Vec<(usize, rustc_data_structures::sync::IntoDynSyncSend<SyncParsedMod>)> =
+        rustc_data_structures::sync::par_map(sync_candidates, |(idx, sf)| {
+            let psess = unsafe { &*(psess_addr as *const ParseSess) };
+            let parser_res = rustc_parse::new_parser_from_source_file(
+                psess,
+                sf.0.0,
+                StripTokens::ShebangAndFrontmatter,
+            );
+            let res = match parser_res {
+                Ok(mut parser) => match parser.parse_mod(exp!(Eof)) {
+                    Ok((inner_attrs, sub_items, spans)) => {
+                        let safe_inner = inner_attrs.iter().all(|a| {
+                            a.is_doc_comment()
+                                || a.has_name(sym::doc)
+                                || a.has_name(sym::allow)
+                                || a.has_name(sym::warn)
+                        });
+                        if safe_inner {
+                            Some((inner_attrs, sub_items, spans))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(diag) => {
+                        diag.cancel();
+                        None
+                    }
+                },
+                Err(diags) => {
+                    for d in diags {
+                        d.cancel();
+                    }
+                    None
+                }
+            };
+            (idx, rustc_data_structures::sync::IntoDynSyncSend(SyncParsedMod(res)))
+        });
+
+    for (idx, res) in parsed {
+        if let Some((inner_attrs, sub_items, spans)) = res.0.0 {
+            let item = &mut items[idx];
+            if let rustc_ast::ItemKind::Mod(_, _, mod_kind) = &mut item.kind {
+                if matches!(mod_kind, rustc_ast::ModKind::Unloaded) {
+                    item.attrs.extend(inner_attrs);
+                    *mod_kind =
+                        rustc_ast::ModKind::Loaded(sub_items, Inline::No { had_parse_error: Ok(()) }, spans);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn mod_dir_path(
     sess: &Session,
     ident: Ident,

@@ -62,10 +62,118 @@ fn is_pure_literal_table_value_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool
 /// - Supports `Field`, `Downcast`, `Index`, `Subslice`, `ConstantIndex`, and immutable `Deref` projections
 /// - Supports `Discriminant`, `Len`/`PtrMetadata`, `Aggregate`, `Repeat`, `RawPtr`, `Cast`
 /// - Allows zero `&mut` references anywhere in `local_decls` and zero mutable borrows (`BorrowKind::Mut`)
-/// - Requires region-free return type (no borrowed local can escape)
-/// - Any shared borrow `Rvalue::Ref(_, Shared, place)` must target an initialized local that is
-///   NEVER mutated after initialization (eliminating E0506/E0597/E0515 mathematically!)
-/// - Runs stack `SmallBitSet(u64)` definite-init fixpoint; any uncertainty falls back to stock NLL!
+/// 128-bit zero-allocation stack bitset for Layer-1 / Layer-2 borrowck dataflow (`<= 128` locals).
+#[derive(Copy, Clone, Eq, PartialEq, Default)]
+struct BitSet128([u64; 2]);
+
+impl BitSet128 {
+    #[inline]
+    fn empty() -> Self {
+        Self([0, 0])
+    }
+    #[inline]
+    fn filled(n: usize) -> Self {
+        if n == 0 {
+            Self([0, 0])
+        } else if n < 64 {
+            Self([(1u64 << n) - 1, 0])
+        } else if n == 64 {
+            Self([u64::MAX, 0])
+        } else if n < 128 {
+            Self([u64::MAX, (1u64 << (n - 64)) - 1])
+        } else {
+            Self([u64::MAX, u64::MAX])
+        }
+    }
+    #[inline]
+    fn contains(&self, i: usize) -> bool {
+        (self.0[i >> 6] & (1u64 << (i & 63))) != 0
+    }
+    #[inline]
+    fn insert(&mut self, i: usize) {
+        self.0[i >> 6] |= 1u64 << (i & 63);
+    }
+    #[inline]
+    fn remove(&mut self, i: usize) {
+        self.0[i >> 6] &= !(1u64 << (i & 63));
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        (self.0[0] | self.0[1]) == 0
+    }
+    #[inline]
+    fn intersect_with(&mut self, other: &Self) -> bool {
+        let n0 = self.0[0] & other.0[0];
+        let n1 = self.0[1] & other.0[1];
+        let ch = n0 != self.0[0] || n1 != self.0[1];
+        self.0 = [n0, n1];
+        ch
+    }
+    #[inline]
+    fn union_with(&mut self, other: &Self) -> bool {
+        let n0 = self.0[0] | other.0[0];
+        let n1 = self.0[1] | other.0[1];
+        let ch = n0 != self.0[0] || n1 != self.0[1];
+        self.0 = [n0, n1];
+        ch
+    }
+}
+
+#[inline]
+fn merge_must_init_128(
+    slot: &mut Option<BitSet128>,
+    incoming: &BitSet128,
+    all_init: &BitSet128,
+) -> bool {
+    match slot {
+        None => {
+            let mut v = *incoming;
+            v.intersect_with(all_init);
+            *slot = Some(v);
+            true
+        }
+        Some(existing) => existing.intersect_with(incoming),
+    }
+}
+
+/// Returns true iff `def_id` and its entire predicate parent chain contain NO region/outlives
+/// predicates and NO higher-ranked (`for<'a>`) clauses. Non-region trait bounds (`Sized`, `Copy`)
+/// are already verified by `typeck` and do not affect NLL borrow checking.
+fn predicates_have_no_regions<'tcx>(tcx: TyCtxt<'tcx>, def_id: rustc_hir::def_id::DefId) -> bool {
+    let mut cur = Some(def_id);
+    while let Some(did) = cur {
+        let preds = tcx.predicates_of(did);
+        for &(clause, _) in preds.predicates {
+            if clause.has_erased_regions()
+                || clause.has_free_regions()
+                || clause.has_bound_regions()
+                || clause.has_infer_regions()
+                || !clause.kind().bound_vars().is_empty()
+                || matches!(
+                    clause.kind().skip_binder(),
+                    ty::ClauseKind::RegionOutlives(..) | ty::ClauseKind::TypeOutlives(..)
+                )
+            {
+                return false;
+            }
+        }
+        cur = preds.parent;
+    }
+    true
+}
+
+/// Layer-1 + Layer-2 Borrowck Fast Path:
+/// - `<= 128` locals on stack `BitSet128` (0 heap allocations for bitsets)
+/// - `Copy` structs/enums/tuples/arrays/raw pointers/region-free `FnPtr` + `&T` shared refs
+/// - Simple non-escaping `&mut T` entry arguments with direct `*arg` / `(*arg).field` / `local.field`
+///   mutations & non-aliasing single-call mutable reborrows (eliminating E0499/E0502/E0384/E0594)
+/// - Local non-mutated shared borrows (`&local` / `&local.field`) with may-live-ref `StorageDead`
+///   dominance verification (eliminating E0597/E0506/E0515)
+/// - `&'static T` constant-only return values
+/// - Affine single-move non-`Copy` region-free constructors/wrappers (eliminating E0382/E0505/E0507/E0509)
+/// - Calls with non-region predicates (`Sized`/`Copy`), arbitrary covariant `&'bound T` args,
+///   and promoted literal tables validated by single-BB verifier.
+/// Any uncertainty falls back unconditionally to stock NLL.
 fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
@@ -73,15 +181,22 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
     promoted: &IndexSlice<Promoted, Body<'tcx>>,
 ) -> bool {
     if !matches!(tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn)
-        || !promoted.is_empty()
         || body.coroutine.is_some()
-        || body.local_decls.len() > 64
+        || body.local_decls.len() > 128
         || !body.required_consts().is_empty()
     {
         return false;
     }
 
-    // Return type must be completely region-free & ref-free so no borrow can ever escape (`E0515`).
+    // Validate any promoted bodies using the conservative single-block pure-literal verifier.
+    if !promoted.is_empty() {
+        for p_body in promoted.iter() {
+            if !verify_single_bb_promoted_body(tcx, p_body) {
+                return false;
+            }
+        }
+    }
+
     fn has_any_ref_or_region<'tcx>(ty: Ty<'tcx>) -> bool {
         if ty.has_erased_regions()
             || ty.has_free_regions()
@@ -105,16 +220,34 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
         }
     }
 
+    // Return type must be completely region-free, OR `&'static T` (with region-free `T`)
+    // assigned ONLY from constants (checked below).
     let ret_ty = body.local_decls[Local::ZERO].ty;
-    if has_any_ref_or_region(ret_ty) || ret_ty.has_param() {
+    if ret_ty.has_param() {
+        return false;
+    }
+    let ret_is_static_const_ref = if has_any_ref_or_region(ret_ty) {
+        let sig_out = tcx.fn_sig(def).instantiate_identity().skip_binder().output();
+        match *sig_out.kind() {
+            ty::Ref(r, inner, Mutability::Not)
+                if r.is_static() && !has_any_ref_or_region(inner) =>
+            {
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if has_any_ref_or_region(ret_ty) && !ret_is_static_const_ref {
         return false;
     }
 
-    // Must not define opaque types or contain nested closures/consts, or non-trivial outlives bounds.
+    // Must not define opaque types, contain nested closures/consts, or carry region outlives predicates.
     let typeck = tcx.typeck(def);
     if !typeck.hidden_types.is_empty()
         || !tcx.nested_bodies_within(def).is_empty()
-        || !tcx.predicates_of(def.to_def_id()).predicates.is_empty()
+        || !predicates_have_no_regions(tcx, def.to_def_id())
     {
         return false;
     }
@@ -123,18 +256,19 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
     let lints_capped = tcx.sess.opts.lint_cap == Some(rustc_session::lint::Level::Allow);
     let num_locals = body.local_decls.len();
 
-    // Every local must be `Copy`, have no `user_ty` ascription, and contain NO `&mut` references
-    // or ADTs with hidden region parameters (only plain `&T` where `T` is region-free or region-free Copy types).
-    fn is_safe_layer1_ty<'tcx>(ty: Ty<'tcx>) -> bool {
+    fn is_safe_layer2_ty<'tcx>(ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Ref(_, inner, Mutability::Not) => !has_any_ref_or_region(*inner),
-            ty::Ref(_, _, Mutability::Mut) => false,
-            ty::Tuple(elems) => elems.iter().all(is_safe_layer1_ty),
+            ty::Ref(_, inner, Mutability::Mut) => !has_any_ref_or_region(*inner),
+            ty::Tuple(elems) => elems.iter().all(|t| !has_any_ref_or_region(t)),
             ty::Array(e, _) | ty::Slice(e) => !has_any_ref_or_region(*e),
             ty::Adt(_, args) => {
                 args.regions().next().is_none() && args.types().all(|t| !has_any_ref_or_region(t))
             }
             ty::RawPtr(inner, _) => !has_any_ref_or_region(*inner),
+            ty::FnPtr(sig, _) => {
+                !sig.skip_binder().inputs_and_output.iter().any(has_any_ref_or_region)
+            }
             ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Never | ty::Str => {
                 true
             }
@@ -142,32 +276,60 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
         }
     }
 
-    let mut ref_locals_mask: u64 = 0;
+    let mut local_is_copy = [false; 128];
+    let mut local_is_mut_ref = [false; 128];
+    let mut ref_locals_mask = BitSet128::empty();
+
     for (local, decl) in body.local_decls.iter_enumerated() {
-        if decl.user_ty.is_some()
-            || decl.ty.has_param()
-            || !is_safe_layer1_ty(decl.ty)
-            || !tcx.type_is_copy_modulo_regions(typing_env, decl.ty)
-        {
+        let li = local.index();
+        if decl.user_ty.is_some() || decl.ty.has_param() || !is_safe_layer2_ty(decl.ty) {
             return false;
         }
-        if has_any_ref_or_region(decl.ty) {
-            ref_locals_mask |= 1u64 << local.index();
+        let is_copy = tcx.type_is_copy_modulo_regions(typing_env, decl.ty);
+        local_is_copy[li] = is_copy;
+
+        match *decl.ty.kind() {
+            ty::Ref(_, inner, Mutability::Mut) => {
+                // Only allow `&mut T` on entry args or temporary reborrows of entry args,
+                // where `T` is region-free & `Copy` (no non-Copy move-out E0507 through `&mut`).
+                if !tcx.type_is_copy_modulo_regions(typing_env, inner) {
+                    return false;
+                }
+                local_is_mut_ref[li] = true;
+                ref_locals_mask.insert(li);
+            }
+            ty::Ref(_, _, Mutability::Not) => {
+                ref_locals_mask.insert(li);
+            }
+            _ => {
+                // Non-Copy locals must be completely region-free (affine wrappers/constructors).
+                if !is_copy && has_any_ref_or_region(decl.ty) {
+                    return false;
+                }
+                if has_any_ref_or_region(decl.ty) {
+                    ref_locals_mask.insert(li);
+                }
+            }
         }
         if !lints_capped && decl.mutability == Mutability::Mut && decl.is_user_variable() {
             return false;
         }
     }
 
-    // Pass 1: Structural safety + collect `borrowed_locals` & `written_locals` (for E0506/E0597).
-    let mut borrowed_locals: u64 = 0;
-    let mut write_counts = [0u8; 64];
+    // Pass 1: Structural safety, borrow-origin tracking, write counts, and immutability guards.
+    let mut borrowed_targets = BitSet128::empty();
+    let mut write_counts = [0u8; 128];
+    let mut has_proj_write = [false; 128];
+    // For each ref local `r` created by `r = &target` or `r = &mut *arg`, store `Some(target_idx)`.
+    let mut borrow_origin: [Option<u8>; 128] = [None; 128];
+    let mut mut_reborrow_locals = BitSet128::empty();
+
     for arg_i in 1..=body.arg_count {
         write_counts[arg_i] = 1;
     }
 
-    let check_place_read = |p: &Place<'tcx>| -> bool {
-        let proj_ok = p.projection.iter().all(|elem| {
+    let check_proj_shapes = |p: &Place<'tcx>| -> bool {
+        p.projection.iter().all(|elem| {
             matches!(
                 elem,
                 mir::PlaceElem::Deref
@@ -177,21 +339,37 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
                     | mir::PlaceElem::ConstantIndex { .. }
                     | mir::PlaceElem::Subslice { .. }
             )
-        });
-        if !proj_ok {
-            return false;
-        }
-        // Prevent E0507 (`cannot move out of *x which is behind a shared reference`):
-        // every read/moved projected place must itself be `Copy`.
-        let pty = p.ty(body, tcx).ty;
-        !pty.has_param() && tcx.type_is_copy_modulo_regions(typing_env, pty)
+        })
     };
+
     let check_operand = |op: &Operand<'tcx>| -> bool {
         match op {
-            Operand::Copy(p) | Operand::Move(p) => check_place_read(p),
+            Operand::Copy(p) => {
+                if !check_proj_shapes(p) {
+                    return false;
+                }
+                let pty = p.ty(body, tcx).ty;
+                !pty.has_param() && tcx.type_is_copy_modulo_regions(typing_env, pty)
+            }
+            Operand::Move(p) => {
+                if !check_proj_shapes(p) {
+                    return false;
+                }
+                let pty = p.ty(body, tcx).ty;
+                if pty.has_param() {
+                    return false;
+                }
+                if tcx.type_is_copy_modulo_regions(typing_env, pty) {
+                    true
+                } else {
+                    // Affine move of a non-Copy value (including `&mut T` reborrows):
+                    // MUST be a whole-local move (empty projection -> zero E0507/E0509/partial-move!).
+                    p.projection.is_empty()
+                }
+            }
             Operand::Constant(c) => {
                 let cty = c.ty();
-                is_safe_layer1_ty(cty) && tcx.type_is_copy_modulo_regions(typing_env, cty)
+                is_safe_layer2_ty(cty) && tcx.type_is_copy_modulo_regions(typing_env, cty)
             }
             Operand::RuntimeChecks(_) => true,
         }
@@ -201,56 +379,133 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
         for stmt in &bb_data.statements {
             match &stmt.kind {
                 StatementKind::Assign(box (lhs, rvalue)) => {
-                    // Only allow writes to whole locals (conservative: no partial-field init or deref-write).
-                    if !lhs.projection.is_empty() {
-                        return false;
-                    }
                     let li = lhs.local.index();
-                    write_counts[li] = write_counts[li].saturating_add(1);
+                    // Check `&'static T` constant-only return invariant.
+                    if ret_is_static_const_ref && li == 0 {
+                        let is_const_use = matches!(
+                            rvalue,
+                            Rvalue::Use(Operand::Constant(_))
+                        ) && lhs.projection.is_empty();
+                        if !is_const_use {
+                            return false;
+                        }
+                    }
+
+                    // Validate LHS projection safety.
+                    if lhs.projection.is_empty() {
+                        write_counts[li] = write_counts[li].saturating_add(1);
+                    } else {
+                        has_proj_write[li] = true;
+                        // Case A: Writing through `&mut T` entry arg (`*arg = v` or `(*arg).f = v`).
+                        let is_mut_arg_deref = li >= 1
+                            && li <= body.arg_count
+                            && local_is_mut_ref[li]
+                            && matches!(lhs.projection.first(), Some(mir::PlaceElem::Deref))
+                            && lhs.projection[1..].iter().all(|e| {
+                                matches!(e, mir::PlaceElem::Field(..) | mir::PlaceElem::Downcast(..))
+                            });
+                        // Case B: Direct field write on a `Copy` local (`x.f = v`).
+                        let is_copy_field_write = local_is_copy[li]
+                            && !ref_locals_mask.contains(li)
+                            && lhs.projection.iter().all(|e| {
+                                matches!(e, mir::PlaceElem::Field(..) | mir::PlaceElem::Downcast(..))
+                            });
+                        if !is_mut_arg_deref && !is_copy_field_write {
+                            return false;
+                        }
+                        if is_copy_field_write {
+                            write_counts[li] = write_counts[li].saturating_add(1);
+                        }
+                    }
+
                     let rv_ok = match rvalue {
                         Rvalue::Use(op)
                         | Rvalue::UnaryOp(_, op)
-                        | Rvalue::Repeat(op, _) => check_operand(op),
+                        | Rvalue::Repeat(op, _) => {
+                            // Do not allow copying/moving a local-origin ref into another local
+                            // (keeps borrow_origin tracking 100% exact without transitive aliasing!).
+                            if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) = rvalue {
+                                let sl = src.local.index();
+                                if src.projection.is_empty()
+                                    && (borrow_origin[sl].is_some()
+                                        || (local_is_mut_ref[li] && local_is_mut_ref[sl]))
+                                {
+                                    // Moving a `&mut` arg or local-origin ref to another local
+                                    // is conservatively rejected so borrow_origin stays 1-hop exact.
+                                    if borrow_origin[sl].is_some() {
+                                        return false;
+                                    }
+                                }
+                            }
+                            check_operand(op)
+                        }
                         Rvalue::BinaryOp(_, box (a, b)) => check_operand(a) && check_operand(b),
                         Rvalue::Cast(_, op, ty) => {
                             check_operand(op)
                                 && !has_any_ref_or_region(*ty)
                                 && tcx.type_is_copy_modulo_regions(typing_env, *ty)
                         }
-                        Rvalue::Discriminant(p) | Rvalue::CopyForDeref(p) => check_place_read(p),
+                        Rvalue::Discriminant(p) | Rvalue::CopyForDeref(p) => {
+                            if matches!(rvalue, Rvalue::CopyForDeref(_)) && local_is_mut_ref[p.local.index()] {
+                                // `CopyForDeref` of `&mut` entry arg is handled via direct deref;
+                                // conservatively fall back if MIR creates CopyForDeref on `&mut`.
+                                return false;
+                            }
+                            check_proj_shapes(p) && {
+                                let pty = p.ty(body, tcx).ty;
+                                !pty.has_param() && tcx.type_is_copy_modulo_regions(typing_env, pty)
+                            }
+                        }
+                        Rvalue::RawPtr(_, p) => check_proj_shapes(p),
                         Rvalue::Aggregate(box kind, ops) => {
                             let kind_ok = matches!(
                                 kind,
                                 AggregateKind::Array(_)
                                     | AggregateKind::Tuple
                                     | AggregateKind::Adt(..)
+                                    | AggregateKind::RawPtr(..)
                             );
                             kind_ok && ops.iter().all(|op| check_operand(op))
                         }
                         Rvalue::Ref(_, mir::BorrowKind::Shared, place) => {
-                            // Note: target of `&place` may be unsized (e.g. `&*slice`), so check
-                            // projection shapes directly without requiring target `Copy`.
-                            let proj_ok = place.projection.iter().all(|elem| {
-                                matches!(
-                                    elem,
-                                    mir::PlaceElem::Deref
-                                        | mir::PlaceElem::Field(..)
-                                        | mir::PlaceElem::Downcast(..)
-                                        | mir::PlaceElem::Index(_)
-                                        | mir::PlaceElem::ConstantIndex { .. }
-                                        | mir::PlaceElem::Subslice { .. }
-                                )
-                            });
-                            if !proj_ok {
+                            if !lhs.projection.is_empty() || !check_proj_shapes(place) {
                                 return false;
                             }
-                            // Only allow borrowing entry arguments (`1..=arg_count`), which
-                            // outlive the entire function body (0 risk of StorageDead E0597!).
                             let target_l = place.local.index();
-                            if target_l < 1 || target_l > body.arg_count {
+                            // If borrowing through `&mut arg` (reborrow `&*arg`), target is `arg`.
+                            if borrow_origin[li].is_some() && borrow_origin[li] != Some(target_l as u8) {
                                 return false;
                             }
-                            borrowed_locals |= 1u64 << target_l;
+                            borrow_origin[li] = Some(target_l as u8);
+                            borrowed_targets.insert(target_l);
+                            true
+                        }
+                        Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place) => {
+                            // Only allow simple reborrow `tmp = &mut *arg` / `&mut (*arg).field`
+                            // from an `&mut` entry arg (`1..=arg_count`), never taking `&mut` of
+                            // arbitrary locals or escaping refs!
+                            if !lhs.projection.is_empty() || !local_is_mut_ref[li] {
+                                return false;
+                            }
+                            let target_l = place.local.index();
+                            let is_arg_mut_reborrow = target_l >= 1
+                                && target_l <= body.arg_count
+                                && local_is_mut_ref[target_l]
+                                && matches!(place.projection.first(), Some(mir::PlaceElem::Deref))
+                                && place.projection[1..].iter().all(|e| {
+                                    matches!(
+                                        e,
+                                        mir::PlaceElem::Field(..) | mir::PlaceElem::Downcast(..)
+                                    )
+                                });
+                            if !is_arg_mut_reborrow {
+                                return false;
+                            }
+                            if borrow_origin[li].is_some() && borrow_origin[li] != Some(target_l as u8) {
+                                return false;
+                            }
+                            borrow_origin[li] = Some(target_l as u8);
+                            mut_reborrow_locals.insert(li);
                             true
                         }
                         _ => false,
@@ -263,6 +518,11 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
                 | StatementKind::StorageDead(_)
                 | StatementKind::Nop
                 | StatementKind::PlaceMention(_) => {}
+                StatementKind::FakeRead(box (_, p)) => {
+                    if !check_proj_shapes(p) {
+                        return false;
+                    }
+                }
                 _ => return false,
             }
         }
@@ -284,15 +544,55 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
                     return false;
                 }
                 let di = destination.local.index();
+                if ret_is_static_const_ref && di == 0 {
+                    return false;
+                }
                 write_counts[di] = write_counts[di].saturating_add(1);
                 if !args.iter().all(|a| check_operand(&a.node)) {
                     return false;
                 }
-                // Callee must return a region-free Copy type (no region outlives ties to inputs).
+                // Callee must return a region-free type (no lifetime outlives ties to inputs).
                 let dest_ty = body.local_decls[destination.local].ty;
                 if has_any_ref_or_region(dest_ty) {
                     return false;
                 }
+
+                // If any arg is `&mut`, verify NO two ref/`&mut` args share the same base local
+                // (prevents E0499 / E0502 aliasing at the call site!).
+                let mut has_mut_arg = false;
+                let mut mut_bases = BitSet128::empty();
+                let mut shared_bases = BitSet128::empty();
+                for a in args.iter() {
+                    let aty = a.node.ty(body, tcx);
+                    if !has_any_ref_or_region(aty) {
+                        continue;
+                    }
+                    let base = match &a.node {
+                        Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
+                            let l = p.local.index();
+                            borrow_origin[l].map_or(l, |o| o as usize)
+                        }
+                        Operand::Constant(_) => continue,
+                        _ => return false,
+                    };
+                    match *aty.kind() {
+                        ty::Ref(_, _, Mutability::Mut) => {
+                            has_mut_arg = true;
+                            if mut_bases.contains(base) || shared_bases.contains(base) {
+                                return false;
+                            }
+                            mut_bases.insert(base);
+                        }
+                        ty::Ref(_, _, Mutability::Not) => {
+                            if mut_bases.contains(base) {
+                                return false;
+                            }
+                            shared_bases.insert(base);
+                        }
+                        _ => return false,
+                    }
+                }
+
                 let all_args_region_free = args
                     .iter()
                     .all(|a| !has_any_ref_or_region(a.node.ty(body, tcx)));
@@ -306,16 +606,15 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
                                 true
                             } else if callee_args.regions().next().is_none()
                                 && !callee_args.types().any(has_any_ref_or_region)
-                                && tcx.predicates_of(callee_def_id).predicates.is_empty()
+                                && predicates_have_no_regions(tcx, callee_def_id)
                             {
-                                // Sound single-covariant-ref callee check: at most 1 shared-ref arg
-                                // with fresh late-bound lifetime (`ReBound`, never `'static`/`ReEarlyParam`),
-                                // zero outlives predicates, and region-free output.
+                                // Sound covariant-ref / non-aliasing `&mut` callee check:
+                                // every ref arg has fresh late-bound `ReBound` lifetime, region-free
+                                // pointee, zero region predicates, and region-free output.
                                 let sig = tcx
                                     .fn_sig(callee_def_id)
                                     .instantiate(tcx, callee_args)
                                     .skip_binder();
-                                let mut ref_arg_count = 0usize;
                                 let inputs_ok = sig.inputs().iter().all(|&in_ty| {
                                     if !has_any_ref_or_region(in_ty) {
                                         return true;
@@ -325,15 +624,19 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
                                             if matches!(r.kind(), ty::ReBound(..))
                                                 && !has_any_ref_or_region(inner) =>
                                         {
-                                            ref_arg_count += 1;
+                                            true
+                                        }
+                                        ty::Ref(r, inner, Mutability::Mut)
+                                            if has_mut_arg
+                                                && matches!(r.kind(), ty::ReBound(..))
+                                                && !has_any_ref_or_region(inner) =>
+                                        {
                                             true
                                         }
                                         _ => false,
                                     }
                                 });
-                                inputs_ok
-                                    && ref_arg_count <= 1
-                                    && !has_any_ref_or_region(sig.output())
+                                inputs_ok && !has_any_ref_or_region(sig.output())
                             } else {
                                 false
                             }
@@ -350,52 +653,127 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
         }
     }
 
-    // Any borrowed entry argument OR any local holding a reference must NEVER be reassigned
-    // (`write_counts <= 1`), eliminating E0506 and `'a -> 'static` reassignment mismatches!
-    for l in 0..num_locals {
-        if ((borrowed_locals | ref_locals_mask) & (1u64 << l)) != 0 && write_counts[l] > 1 {
+    // Immutability & non-reassignment guards (eliminating E0384, E0594, E0506, `'a -> 'static`!):
+    for (local, decl) in body.local_decls.iter_enumerated() {
+        let l = local.index();
+        // Any shared-borrowed target (other than `&mut` entry arg whose reborrow is checked in Pass 2)
+        // must NEVER be mutated (`write_counts <= 1`).
+        if borrowed_targets.contains(l) && write_counts[l] > 1 {
             return false;
+        }
+        // Any local holding a reference must NEVER be reassigned (`write_counts <= 1`, except `_0`
+        // when `ret_is_static_const_ref` where every write is already verified to be a Constant).
+        if ref_locals_mask.contains(l) && !(ret_is_static_const_ref && l == 0) && write_counts[l] > 1 {
+            return false;
+        }
+        // Preserve E0384 (`cannot assign twice to immutable variable`) & E0594 (`cannot assign to field
+        // of immutable variable`): non-`mut` user variables may be initialized at most once with no
+        // direct field writes (unless deref-writing through an `&mut T` arg).
+        if decl.is_user_variable() && decl.mutability == Mutability::Not {
+            if write_counts[l] > 1 {
+                return false;
+            }
+            if has_proj_write[l] && !local_is_mut_ref[l] {
+                return false;
+            }
         }
     }
 
-    // Pass 2: Stack `SmallBitSet(u64)` forward definite-initialization fixpoint.
+    // Pass 2: Stack `BitSet128` forward dataflow fixpoint:
+    // - `entry_init`: MUST-initialized locals (intersection `&` at CFG joins)
+    // - `entry_live_refs`: MAY-live local-origin borrow locals (union `|` at CFG joins)
+    //   checking `StorageDead(target)` dominance (zero E0597) and exclusive `&mut` reborrow
+    //   non-aliasing (zero E0499/E0502) and affine non-Copy move tracking (zero E0382/E0505)!
     let num_bbs = body.basic_blocks.len();
-    let all_init = SmallBitSet::new_filled(num_locals);
-    let mut entry_init: Vec<Option<SmallBitSet>> = vec![None; num_bbs];
-    let mut start_state = SmallBitSet::new_empty(num_locals);
+    let all_init = BitSet128::filled(num_locals);
+    let mut entry_init: Vec<Option<BitSet128>> = vec![None; num_bbs];
+    let mut entry_live_refs: Vec<BitSet128> = vec![BitSet128::empty(); num_bbs];
+
+    let mut start_init = BitSet128::empty();
     for arg_i in 1..=body.arg_count {
-        start_state.insert(arg_i);
+        start_init.insert(arg_i);
     }
     if matches!(body.local_decls[Local::ZERO].ty.kind(), ty::Tuple(e) if e.is_empty()) {
-        start_state.insert(0);
+        start_init.insert(0);
     }
-    entry_init[0] = Some(start_state);
+    entry_init[0] = Some(start_init);
 
-    let place_init = |p: &Place<'tcx>, state: &SmallBitSet| -> bool {
-        if !state.contains(p.local.index()) {
+    let has_active_borrow_of = |target: usize, live_refs: &BitSet128| -> bool {
+        if live_refs.is_empty() {
+            return false;
+        }
+        for r in 0..num_locals {
+            if live_refs.contains(r) && borrow_origin[r] == Some(target as u8) {
+                return true;
+            }
+        }
+        false
+    };
+    let has_active_mut_borrow_of = |target: usize, live_refs: &BitSet128| -> bool {
+        if live_refs.is_empty() {
+            return false;
+        }
+        for r in 0..num_locals {
+            if live_refs.contains(r)
+                && mut_reborrow_locals.contains(r)
+                && borrow_origin[r] == Some(target as u8)
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    let place_read_ok = |p: &Place<'tcx>, init: &BitSet128, live_refs: &BitSet128| -> bool {
+        let li = p.local.index();
+        if !init.contains(li) {
+            return false;
+        }
+        // Cannot read a base local while an `&mut` reborrow of it is active!
+        if has_active_mut_borrow_of(li, live_refs) {
             return false;
         }
         p.projection.iter().all(|elem| match elem {
-            mir::PlaceElem::Index(idx_local) => state.contains(idx_local.index()),
+            mir::PlaceElem::Index(idx_local) => init.contains(idx_local.index()),
             _ => true,
         })
     };
-    let op_init = |op: &Operand<'tcx>, state: &SmallBitSet| -> bool {
-        match op {
-            Operand::Copy(p) | Operand::Move(p) => place_init(p, state),
-            Operand::Constant(_) | Operand::RuntimeChecks(_) => true,
-        }
-    };
+
+    let consume_operand =
+        |op: &Operand<'tcx>, init: &mut BitSet128, live_refs: &mut BitSet128| -> bool {
+            match op {
+                Operand::Copy(p) => place_read_ok(p, init, live_refs),
+                Operand::Move(p) => {
+                    if !place_read_ok(p, init, live_refs) {
+                        return false;
+                    }
+                    let li = p.local.index();
+                    if !local_is_copy[li] {
+                        // Affine non-Copy move: target must not be currently borrowed (zero E0505!),
+                        // and moving marks it uninitialized (zero E0382!).
+                        if has_active_borrow_of(li, live_refs) {
+                            return false;
+                        }
+                        init.remove(li);
+                        live_refs.remove(li);
+                    }
+                    true
+                }
+                Operand::Constant(_) | Operand::RuntimeChecks(_) => true,
+            }
+        };
 
     let rpo: Vec<BasicBlock> = traversal::reverse_postorder(body).map(|(bb, _)| bb).collect();
     let mut changed = true;
     while changed {
         changed = false;
         for &bb in &rpo {
-            let Some(mut state) = entry_init[bb.index()].clone() else {
+            let Some(mut init) = entry_init[bb.index()] else {
                 continue;
             };
+            let mut live_refs = entry_live_refs[bb.index()];
             let bb_data = &body.basic_blocks[bb];
+
             for stmt in &bb_data.statements {
                 match &stmt.kind {
                     StatementKind::Assign(box (lhs, rvalue)) => {
@@ -403,87 +781,129 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
                             Rvalue::Use(op)
                             | Rvalue::UnaryOp(_, op)
                             | Rvalue::Cast(_, op, _)
-                            | Rvalue::Repeat(op, _) => op_init(op, &state),
+                            | Rvalue::Repeat(op, _) => consume_operand(op, &mut init, &mut live_refs),
                             Rvalue::BinaryOp(_, box (a, b)) => {
-                                op_init(a, &state) && op_init(b, &state)
+                                consume_operand(a, &mut init, &mut live_refs)
+                                    && consume_operand(b, &mut init, &mut live_refs)
                             }
                             Rvalue::Discriminant(p)
                             | Rvalue::CopyForDeref(p)
-                            | Rvalue::Ref(_, _, p) => place_init(p, &state),
-                            Rvalue::Aggregate(_, ops) => ops.iter().all(|o| op_init(o, &state)),
+                            | Rvalue::RawPtr(_, p) => place_read_ok(p, &init, &live_refs),
+                            Rvalue::Ref(_, mir::BorrowKind::Shared, p) => {
+                                place_read_ok(p, &init, &live_refs)
+                            }
+                            Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, p) => {
+                                // Exclusive `&mut` reborrow: base must have NO active borrow at all!
+                                place_read_ok(p, &init, &live_refs)
+                                    && !has_active_borrow_of(p.local.index(), &live_refs)
+                            }
+                            Rvalue::Aggregate(_, ops) => {
+                                ops.iter().all(|o| consume_operand(o, &mut init, &mut live_refs))
+                            }
                             _ => false,
                         };
                         if !reads_ok {
                             return false;
                         }
-                        state.insert(lhs.local.index());
+                        let li = lhs.local.index();
+                        if !lhs.projection.is_empty() {
+                            // Writing through `*mut_arg` or `local.field`: base must be initialized
+                            // and have NO active borrow (prevents E0506 / E0499!).
+                            if !init.contains(li) || has_active_borrow_of(li, &live_refs) {
+                                return false;
+                            }
+                        } else {
+                            if has_active_borrow_of(li, &live_refs) {
+                                return false;
+                            }
+                            init.insert(li);
+                            if borrow_origin[li].is_some() {
+                                live_refs.insert(li);
+                            }
+                        }
+                    }
+                    StatementKind::FakeRead(box (_, p)) => {
+                        if !place_read_ok(p, &init, &live_refs) {
+                            return false;
+                        }
                     }
                     StatementKind::StorageDead(l) => {
-                        state.remove(l.index());
+                        let li = l.index();
+                        // Zero E0597: a local cannot die while any borrow of it may still be live!
+                        if has_active_borrow_of(li, &live_refs) {
+                            return false;
+                        }
+                        init.remove(li);
+                        live_refs.remove(li);
                     }
                     _ => {}
                 }
             }
+
             let term = bb_data.terminator();
+            let mut propagate = |succ: BasicBlock,
+                                 out_init: &BitSet128,
+                                 out_refs: &BitSet128| {
+                if merge_must_init_128(&mut entry_init[succ.index()], out_init, &all_init) {
+                    changed = true;
+                }
+                if entry_live_refs[succ.index()].union_with(out_refs) {
+                    changed = true;
+                }
+            };
+
             match &term.kind {
                 TerminatorKind::Return => {
-                    if !state.contains(0) {
+                    if !init.contains(0) {
                         return false;
                     }
                 }
                 TerminatorKind::SwitchInt { discr, targets } => {
-                    if !op_init(discr, &state) {
+                    if !consume_operand(discr, &mut init, &mut live_refs) {
                         return false;
                     }
                     for succ in targets.all_targets() {
-                        if merge_must_init(&mut entry_init[succ.index()], &state, &all_init) {
-                            changed = true;
-                        }
+                        propagate(*succ, &init, &live_refs);
                     }
                 }
                 TerminatorKind::Assert { cond, target, unwind, .. } => {
-                    if !op_init(cond, &state) {
+                    if !consume_operand(cond, &mut init, &mut live_refs) {
                         return false;
                     }
-                    if merge_must_init(&mut entry_init[target.index()], &state, &all_init) {
-                        changed = true;
-                    }
+                    propagate(*target, &init, &live_refs);
                     if let mir::UnwindAction::Cleanup(cleanup_bb) = unwind {
-                        if merge_must_init(&mut entry_init[cleanup_bb.index()], &state, &all_init) {
-                            changed = true;
-                        }
+                        propagate(*cleanup_bb, &init, &live_refs);
                     }
                 }
                 TerminatorKind::Goto { target } => {
-                    if merge_must_init(&mut entry_init[target.index()], &state, &all_init) {
-                        changed = true;
-                    }
+                    propagate(*target, &init, &live_refs);
                 }
-                TerminatorKind::Drop { target, unwind, .. } => {
-                    if merge_must_init(&mut entry_init[target.index()], &state, &all_init) {
-                        changed = true;
+                TerminatorKind::Drop { place, target, unwind, .. } => {
+                    if has_active_borrow_of(place.local.index(), &live_refs) {
+                        return false;
                     }
+                    propagate(*target, &init, &live_refs);
                     if let mir::UnwindAction::Cleanup(cleanup_bb) = unwind {
-                        if merge_must_init(&mut entry_init[cleanup_bb.index()], &state, &all_init) {
-                            changed = true;
-                        }
+                        propagate(*cleanup_bb, &init, &live_refs);
                     }
                 }
                 TerminatorKind::Call { args, destination, target, unwind, .. } => {
-                    if !args.iter().all(|a| op_init(&a.node, &state)) {
+                    for a in args.iter() {
+                        if !consume_operand(&a.node, &mut init, &mut live_refs) {
+                            return false;
+                        }
+                    }
+                    let di = destination.local.index();
+                    if has_active_borrow_of(di, &live_refs) {
                         return false;
                     }
                     if let Some(t) = target {
-                        let mut post_call = state.clone();
-                        post_call.insert(destination.local.index());
-                        if merge_must_init(&mut entry_init[t.index()], &post_call, &all_init) {
-                            changed = true;
-                        }
+                        let mut post_init = init;
+                        post_init.insert(di);
+                        propagate(*t, &post_init, &live_refs);
                     }
                     if let mir::UnwindAction::Cleanup(cleanup_bb) = unwind {
-                        if merge_must_init(&mut entry_init[cleanup_bb.index()], &state, &all_init) {
-                            changed = true;
-                        }
+                        propagate(*cleanup_bb, &init, &live_refs);
                     }
                 }
                 TerminatorKind::Unreachable
@@ -495,10 +915,68 @@ fn try_layer1_copy_and_readonly_ref_fast_path<'tcx>(
     }
 
     if should_emit_borrowck_facts(tcx) {
-        emit_borrowck_semantic_facts(tcx, def, body, borrowed_locals == 0, true);
+        emit_borrowck_semantic_facts(tcx, def, body, borrowed_targets.is_empty(), true);
     }
     tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.borrowck_fast_path_hits);
     true
+}
+
+/// Conservative single-block verifier for promoted constant bodies (`promoted` slice).
+fn verify_single_bb_promoted_body<'tcx>(tcx: TyCtxt<'tcx>, b: &Body<'tcx>) -> bool {
+    if b.basic_blocks.len() != 1 || b.arg_count != 0 {
+        return false;
+    }
+    let n_locals = b.local_decls.len();
+    for decl in &b.local_decls {
+        if !is_pure_literal_table_value_ty(tcx, decl.ty)
+            || matches!(decl.ty.kind(), ty::Ref(..))
+        {
+            return false;
+        }
+    }
+    let mut init = vec![false; n_locals];
+    let bb = &b.basic_blocks[BasicBlock::from_usize(0)];
+    let op_ok = |op: &Operand<'tcx>, init: &[bool]| -> bool {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => p.projection.is_empty() && init[p.local.index()],
+            Operand::Constant(c) => is_pure_literal_table_value_ty(tcx, c.ty()),
+            Operand::RuntimeChecks(_) => true,
+        }
+    };
+    for stmt in &bb.statements {
+        match &stmt.kind {
+            StatementKind::Assign(box (lhs, rv)) => {
+                if !lhs.projection.is_empty() {
+                    return false;
+                }
+                let ok = match rv {
+                    Rvalue::Use(op) | Rvalue::UnaryOp(_, op) | Rvalue::Repeat(op, _) => {
+                        op_ok(op, &init)
+                    }
+                    Rvalue::BinaryOp(_, box (a, b)) => op_ok(a, &init) && op_ok(b, &init),
+                    Rvalue::Aggregate(box kind, ops) => {
+                        matches!(
+                            kind,
+                            AggregateKind::Array(_)
+                                | AggregateKind::Tuple
+                                | AggregateKind::Adt(..)
+                        ) && ops.iter().all(|o| op_ok(o, &init))
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+                init[lhs.local.index()] = true;
+            }
+            StatementKind::StorageLive(_)
+            | StatementKind::StorageDead(_)
+            | StatementKind::Nop
+            | StatementKind::PlaceMention(_) => {}
+            _ => return false,
+        }
+    }
+    matches!(bb.terminator().kind, TerminatorKind::Return) && init[0]
 }
 
 /// Layer-0B fast path for pure-literal `const` / `static` lookup tables (including promoted arrays)

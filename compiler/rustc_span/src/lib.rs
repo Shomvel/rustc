@@ -144,6 +144,25 @@ pub fn create_session_globals_then<R>(
     SESSION_GLOBALS.set(&session_globals, f)
 }
 
+// KFRC-PATCH: Wave 3 — Heap-boxed `SessionGlobals` variant allowing the caller to offload
+// `drop(Box<SessionGlobals>)` onto the background FIFO reaper after `GlobalCtxt` & `Session`
+// have been queued for reaping (zero synchronous drop latency, guaranteed strict drop order).
+pub fn create_boxed_session_globals_then<R>(
+    edition: Edition,
+    extra_symbols: &[&'static str],
+    sm_inputs: Option<SourceMapInputs>,
+    f: impl FnOnce() -> R,
+) -> (R, Box<SessionGlobals>) {
+    assert!(
+        !SESSION_GLOBALS.is_set(),
+        "SESSION_GLOBALS should never be overwritten! \
+         Use another thread if you need another SessionGlobals"
+    );
+    let session_globals = Box::new(SessionGlobals::new(edition, extra_symbols, sm_inputs));
+    let res = SESSION_GLOBALS.set(&session_globals, f);
+    (res, session_globals)
+}
+
 pub fn set_session_globals_then<R>(session_globals: &SessionGlobals, f: impl FnOnce() -> R) -> R {
     assert!(
         !SESSION_GLOBALS.is_set(),

@@ -414,26 +414,48 @@ fn mir_built(tcx: TyCtxt<'_>, def: LocalDefId) -> &Steal<Body<'_>> {
 
     pass_manager::dump_mir_for_phase_change(tcx, &body);
 
-    pm::run_passes(
-        tcx,
-        &mut body,
-        &[
-            // MIR-level lints.
-            &Lint(check_inline::CheckForceInline),
-            &Lint(check_call_recursion::CheckCallRecursion),
-            // Check callee's target features match callers target features when
-            // using `#[inline(always)]`
-            &Lint(check_inline_always_target_features::CheckInlineAlwaysTargetFeature),
-            &Lint(check_packed_ref::CheckPackedRef),
-            &Lint(check_const_item_mutation::CheckConstItemMutation),
-            &Lint(function_item_references::FunctionItemReferences),
-            // What we need to do constant evaluation.
-            &simplify::SimplifyCfg::Initial,
-            &Lint(sanity_check::SanityCheck),
-        ],
-        None,
-        pm::Optimizations::Allowed,
-    );
+    // KFRC-PATCH: Wave 3 — Under `--cap-lints=allow`, skip pure-lint MIR passes
+    // (`CheckCallRecursion`, `CheckConstItemMutation`, `FunctionItemReferences`), preserving
+    // all hard error checks (`CheckForceInline`, `CheckInlineAlwaysTargetFeature`, `CheckPackedRef`)
+    // and structural CFG simplification + sanity checks.
+    if tcx.sess.opts.unstable_opts.kfrc_dod
+        && tcx.sess.opts.lint_cap == Some(rustc_session::lint::Level::Allow)
+    {
+        pm::run_passes(
+            tcx,
+            &mut body,
+            &[
+                &Lint(check_inline::CheckForceInline),
+                &Lint(check_inline_always_target_features::CheckInlineAlwaysTargetFeature),
+                &Lint(check_packed_ref::CheckPackedRef),
+                &simplify::SimplifyCfg::Initial,
+                &Lint(sanity_check::SanityCheck),
+            ],
+            None,
+            pm::Optimizations::Allowed,
+        );
+    } else {
+        pm::run_passes(
+            tcx,
+            &mut body,
+            &[
+                // MIR-level lints.
+                &Lint(check_inline::CheckForceInline),
+                &Lint(check_call_recursion::CheckCallRecursion),
+                // Check callee's target features match callers target features when
+                // using `#[inline(always)]`
+                &Lint(check_inline_always_target_features::CheckInlineAlwaysTargetFeature),
+                &Lint(check_packed_ref::CheckPackedRef),
+                &Lint(check_const_item_mutation::CheckConstItemMutation),
+                &Lint(function_item_references::FunctionItemReferences),
+                // What we need to do constant evaluation.
+                &simplify::SimplifyCfg::Initial,
+                &Lint(sanity_check::SanityCheck),
+            ],
+            None,
+            pm::Optimizations::Allowed,
+        );
+    }
     tcx.alloc_steal_mir(body)
 }
 

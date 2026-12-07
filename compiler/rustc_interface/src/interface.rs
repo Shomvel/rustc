@@ -39,7 +39,9 @@ pub type Result<T> = result::Result<T, ErrorGuaranteed>;
 /// Can be used to run `rustc_interface` queries.
 /// Created by passing [`Config`] to [`run_compiler`].
 pub struct Compiler {
-    pub sess: Session,
+    // KFRC-PATCH: Wave 3 — Heap-boxed `Session` preserves stable address when `GlobalCtxt`
+    // and `Session` are offloaded in FIFO order to the background reaper.
+    pub sess: Box<Session>,
     pub codegen_backend: Box<dyn CodegenBackend>,
     pub(crate) override_queries: Option<fn(&Session, &mut Providers)>,
 
@@ -536,7 +538,7 @@ pub fn run_compiler<R: Send>(config: Config, f: impl FnOnce(&Compiler) -> R + Se
             util::check_abi_required_features(&sess);
 
             let compiler = Compiler {
-                sess,
+                sess: Box::new(sess),
                 codegen_backend,
                 override_queries: config.override_queries,
                 current_gcx,
@@ -569,16 +571,27 @@ pub fn run_compiler<R: Send>(config: Config, f: impl FnOnce(&Compiler) -> R + Se
             // "panic in a destructor during cleanup".
             compiler.sess.dcx().flush_delayed();
 
-            let res = match res {
+            // KFRC-PATCH: Wave 3 — Offload `Box<Session>` drop onto the same FIFO background
+            // reaper that received `GlobalCtxt + Arenas` (after dropping `!Send` `codegen_backend`
+            // on the main thread). Runs even on error unwind because diagnostics are already flushed.
+            let async_reap = util::should_async_reap(&compiler.sess);
+            let prof = compiler.sess.prof.clone();
+            let Compiler { sess, codegen_backend, .. } = compiler;
+            drop(codegen_backend);
+            if async_reap {
+                let sess_send = util::KfrcReapSend(sess);
+                util::enqueue_reap(Box::new(move || {
+                    let _ = sess_send;
+                }));
+            } else {
+                prof.generic_activity("drop_compiler").run(move || drop(sess));
+            }
+
+            match res {
                 Ok(res) => res,
                 // Resume unwinding if a panic happened.
                 Err(err) => std::panic::resume_unwind(err),
-            };
-
-            let prof = compiler.sess.prof.clone();
-            prof.generic_activity("drop_compiler").run(move || drop(compiler));
-
-            res
+            }
         },
     )
 }

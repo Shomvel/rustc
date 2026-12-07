@@ -152,10 +152,11 @@ enum State {
 }
 
 pub struct AllocDecodingState {
-    // For each `AllocId`, we keep track of which decoding state it's currently in.
-    decoding_state: Vec<Lock<State>>,
+    // KFRC-PATCH: Wave 3 — Lazy `OnceLock` state table + shared `Arc<[u64]>` offsets so
+    // `CrateMetadata::new` allocates 0 bytes and 0 mutexes until an allocation is decoded.
+    decoding_state: std::sync::OnceLock<Box<[Lock<State>]>>,
     // The offsets of each allocation in the data stream.
-    data_offsets: Vec<u64>,
+    data_offsets: std::sync::Arc<[u64]>,
 }
 
 impl AllocDecodingState {
@@ -165,10 +166,21 @@ impl AllocDecodingState {
     }
 
     pub fn new(data_offsets: Vec<u64>) -> Self {
-        let decoding_state =
-            std::iter::repeat_with(|| Lock::new(State::Empty)).take(data_offsets.len()).collect();
+        Self::new_shared(std::sync::Arc::from(data_offsets))
+    }
 
-        Self { decoding_state, data_offsets }
+    pub fn new_shared(data_offsets: std::sync::Arc<[u64]>) -> Self {
+        Self { decoding_state: std::sync::OnceLock::new(), data_offsets }
+    }
+
+    #[inline]
+    fn states(&self) -> &[Lock<State>] {
+        self.decoding_state.get_or_init(|| {
+            std::iter::repeat_with(|| Lock::new(State::Empty))
+                .take(self.data_offsets.len())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
     }
 }
 
@@ -206,7 +218,7 @@ impl<'s> AllocDecodingSession<'s> {
         // It is also impossible to create two allocations (call them A and B) where A is a pointer to B, and B
         // is a pointer to A, because attempting to evaluate either of those consts will produce a
         // query cycle, failing compilation.
-        let mut entry = self.state.decoding_state[idx].lock();
+        let mut entry = self.state.states()[idx].lock();
         // Check the decoding state to see if it's already decoded or if we should
         // decode it here.
         if let State::Done(alloc_id) = *entry {

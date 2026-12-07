@@ -34,6 +34,15 @@ pub fn emit_wrapper_file(sess: &Session, data: &[u8], tmpdir: &Path, name: &str)
 }
 
 pub fn encode_and_write_metadata(tcx: TyCtxt<'_>) -> EncodedMetadata {
+    // KFRC-PATCH: Wave 3 WorkspaceCtxt — Skip disk `.rmeta` serialization (`TempDir`, `File::create`,
+    // `rename`, `mmap`) when `-Z kfrc-inmem-rmeta` is active inside a single-process `WorkspaceCtxt`
+    // (crate signatures & cross-crate summaries are already shared directly in `WorkspaceMemoryGraph`).
+    if tcx.sess.opts.unstable_opts.kfrc_inmem_rmeta
+        && std::env::var_os("KFRC_SERVER_ACTIVE").is_some()
+    {
+        return EncodedMetadata::empty();
+    }
+
     let out_filename = filename_for_metadata(tcx.sess, tcx.output_filenames(()));
     // To avoid races with another rustc process scanning the output directory,
     // we need to write the file somewhere else and atomically move it to its

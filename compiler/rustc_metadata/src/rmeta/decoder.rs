@@ -99,8 +99,6 @@ pub(crate) struct CrateMetadata {
     raw_proc_macros: Option<&'static [ProcMacro]>,
     /// Source maps for code from the crate.
     source_map_import_info: Lock<Vec<Option<ImportedSourceFile>>>,
-    /// Likewise for ExpnHash.
-    expn_hash_map: OnceLock<UnhashMap<ExpnHash, ExpnIndex>>,
     /// Used for decoding interpret::AllocIds in a cached & thread-safe manner.
     alloc_decoding_state: AllocDecodingState,
     /// KFRC-PATCH: Sharded `DefKey` cache eliminates coherence lock contention under `-Z threads=N`.
@@ -726,6 +724,56 @@ impl MetadataBlob {
     }
 
     pub(crate) fn get_root(&self) -> CrateRoot {
+        // KFRC-PATCH: Wave 3 — Reuse decoded `CrateRoot` template across `kfrc-server` sessions
+        // keyed by the stable `PersistentMetadataCache` blob pointer, re-interning only the two
+        // session-local `Symbol` fields (`header.name` and `proc_macro_data.stability.feature`).
+        if std::env::var_os("KFRC_SERVER_ACTIVE").is_some() {
+            struct CachedCrateRoot {
+                root: CrateRoot,
+                name: String,
+                pm_stability_feature: Option<String>,
+            }
+            // SAFETY: The two `Symbol` fields inside `root` are always overwritten via
+            // `Symbol::intern` before the returned clone is ever observed.
+            unsafe impl Send for CachedCrateRoot {}
+            unsafe impl Sync for CachedCrateRoot {}
+
+            static ROOT_CACHE: OnceLock<
+                rustc_data_structures::sync::RwLock<
+                    FxHashMap<(usize, usize), Arc<CachedCrateRoot>>,
+                >,
+            > = OnceLock::new();
+
+            let cache = ROOT_CACHE.get_or_init(|| {
+                rustc_data_structures::sync::RwLock::new(FxHashMap::default())
+            });
+            let key = (self.as_ptr() as usize, self.len());
+            let entry = if let Some(hit) = cache.read().get(&key) {
+                Arc::clone(hit)
+            } else {
+                let pos = self.root_pos();
+                let decoded = LazyValue::<CrateRoot>::from_position(pos).decode(self);
+                let name = decoded.header.name.as_str().to_owned();
+                let pm_stability_feature = decoded
+                    .proc_macro_data
+                    .as_ref()
+                    .and_then(|d| d.stability.as_ref())
+                    .map(|s| s.feature.as_str().to_owned());
+                let entry = Arc::new(CachedCrateRoot { root: decoded, name, pm_stability_feature });
+                cache.write().insert(key, Arc::clone(&entry));
+                entry
+            };
+            let mut root = entry.root.clone();
+            root.header.name = Symbol::intern(&entry.name);
+            if let (Some(pm), Some(feat)) =
+                (root.proc_macro_data.as_mut(), entry.pm_stability_feature.as_deref())
+            {
+                if let Some(stab) = pm.stability.as_mut() {
+                    stab.feature = Symbol::intern(feat);
+                }
+            }
+            return root;
+        }
         let pos = self.root_pos();
         LazyValue::<CrateRoot>::from_position(pos).decode(self)
     }
@@ -1585,7 +1633,7 @@ impl<'a> CrateMetadataRef<'a> {
             // Slow path: We need to find out the new `DefIndex` of the provided
             // `DefPathHash`, if its still exists. This requires decoding every `DefPathHash`
             // stored in this crate.
-            let map = self.cdata.expn_hash_map.get_or_init(|| {
+            let map = self.cdata.predecoded.expn_hash_map.get_or_init(|| {
                 let end_id = self.root.expn_hashes.size() as u32;
                 let mut map =
                     UnhashMap::with_capacity_and_hasher(end_id as usize, Default::default());
@@ -1883,12 +1931,11 @@ impl CrateMetadata {
         private_dep: bool,
         host_hash: Option<Svh>,
     ) -> CrateMetadata {
-        // KFRC-PATCH: Wave 2 #2 — Reuse session-independent pre-decoded `trait_impls`,
-        // `def_path_hash_map`, and `interpret_alloc_offsets` across `kfrc-rustc-server`
-        // requests keyed by the stable `PersistentMetadataCache` blob pointer.
+        // KFRC-PATCH: Wave 3 — Zero-copy `Arc<[u64]>` + lazy `OnceLock` `AllocDecodingState`
+        // (eliminates per-request `to_vec()` + eager thousands-of-locks allocation for std crates).
         let predecoded = get_or_build_predecoded_tables(&blob, &root);
         let alloc_decoding_state =
-            AllocDecodingState::new(predecoded.interpret_alloc_offsets.to_vec());
+            AllocDecodingState::new_shared(Arc::clone(&predecoded.interpret_alloc_offsets));
 
         let mut cdata = CrateMetadata {
             blob,
@@ -1897,7 +1944,6 @@ impl CrateMetadata {
             incoherent_impls: Default::default(),
             raw_proc_macros,
             source_map_import_info: Lock::new(Vec::new()),
-            expn_hash_map: Default::default(),
             alloc_decoding_state,
             cnum,
             cnum_map,
@@ -1930,7 +1976,7 @@ impl CrateMetadata {
     }
 
     pub(crate) fn target_modifiers(&self) -> TargetModifiers {
-        self.root.decode_target_modifiers(&self.blob).collect()
+        self.predecoded.target_modifiers.to_vec()
     }
 
     /// Keep `new_extern_crate` if it looks better in diagnostics
@@ -2066,11 +2112,13 @@ impl CrateMetadata {
 struct PredecodedTables {
     trait_impls: FxIndexMap<(u32, DefIndex), LazyArray<(DefIndex, Option<SimplifiedType>)>>,
     def_path_hash_map: DefPathHashMapRef<'static>,
-    interpret_alloc_offsets: Box<[u64]>,
+    interpret_alloc_offsets: Arc<[u64]>,
+    expn_hash_map: OnceLock<UnhashMap<ExpnHash, ExpnIndex>>,
+    target_modifiers: Box<[TargetModifier]>,
 }
 
 // SAFETY: `DefPathHashMapRef<'static>` is backed by an immutable `OwnedSlice` (`Arc<dyn Send+Sync>`),
-// and `FxIndexMap`/`Box<[u64]>` contain only plain integers and `LazyArray` byte offsets.
+// and all other fields contain only plain integers, `LazyArray` byte offsets, and `OnceLock`.
 unsafe impl Send for PredecodedTables {}
 unsafe impl Sync for PredecodedTables {}
 
@@ -2102,7 +2150,14 @@ fn build_predecoded_tables(blob: &MetadataBlob, root: &CrateRoot) -> PredecodedT
         .decode(blob)
         .map(|trait_impls| (trait_impls.trait_id, trait_impls.impls))
         .collect();
-    let interpret_alloc_offsets: Box<[u64]> = root.interpret_alloc_index.decode(blob).collect();
+    let interpret_alloc_offsets: Arc<[u64]> = root.interpret_alloc_index.decode(blob).collect();
     let def_path_hash_map = root.def_path_hash_map.decode(blob);
-    PredecodedTables { trait_impls, def_path_hash_map, interpret_alloc_offsets }
+    let target_modifiers: Box<[TargetModifier]> = root.decode_target_modifiers(blob).collect();
+    PredecodedTables {
+        trait_impls,
+        def_path_hash_map,
+        interpret_alloc_offsets,
+        expn_hash_map: OnceLock::new(),
+        target_modifiers,
+    }
 }

@@ -984,9 +984,28 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
 
     let incremental = dep_graph.is_fully_enabled();
 
-    let gcx_cell = OnceLock::new();
-    let arena = WorkerLocal::new(|_| Arena::default());
-    let hir_arena = WorkerLocal::new(|_| rustc_hir::Arena::default());
+    // KFRC-PATCH: Wave 3 — Heap-box `hir_arena`, `arena`, and `gcx_cell` via raw heap pointers
+    // so their addresses stay stable and ownership can be transferred cleanly into the FIFO
+    // background reaper (zero synchronous `drop(GlobalCtxt)` latency!).
+    // `ReapableGcx` drops fields in strict declaration order: `gcx_cell -> arena -> hir_arena`,
+    // and also acts as an unwind-safe guard if `inner(...)` panics.
+    struct ReapableGcx {
+        _gcx_cell: Box<OnceLock<GlobalCtxt<'static>>>,
+        _arena: Box<WorkerLocal<Arena<'static>>>,
+        _hir_arena: Box<WorkerLocal<rustc_hir::Arena<'static>>>,
+    }
+    let hir_arena_ptr = Box::into_raw(Box::new(WorkerLocal::new(|_| rustc_hir::Arena::default())));
+    let arena_ptr = Box::into_raw(Box::new(WorkerLocal::new(|_| Arena::default())));
+    let gcx_cell_ptr = Box::into_raw(Box::new(OnceLock::<GlobalCtxt<'static>>::new()));
+
+    // Unwind guard: if `inner(...)` panics, reconstruct and drop synchronously in strict order.
+    let mut owned_guard: Option<ReapableGcx> = Some(unsafe {
+        ReapableGcx {
+            _gcx_cell: Box::from_raw(gcx_cell_ptr),
+            _arena: Box::from_raw(arena_ptr),
+            _hir_arena: Box::from_raw(hir_arena_ptr),
+        }
+    });
 
     // This closure is necessary to force rustc to perform the correct lifetime
     // subtyping for GlobalCtxt::enter to be allowed.
@@ -1042,15 +1061,33 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
         )
     });
 
-    inner(
-        &compiler.sess,
-        compiler.current_gcx.clone(),
-        Arc::clone(&compiler.jobserver_proxy),
-        &gcx_cell,
-        &arena,
-        &hir_arena,
-        f,
-    )
+    // SAFETY: `gcx_cell_ptr`, `arena_ptr`, and `hir_arena_ptr` remain live and pinned on the heap
+    // inside `owned_guard` for the entire duration of `inner(...)` and until dropped in strict
+    // order (`gcx_cell -> arena -> hir_arena`) before `Box<Session>` and `Box<SessionGlobals>`.
+    let res = unsafe {
+        inner(
+            &compiler.sess,
+            compiler.current_gcx.clone(),
+            Arc::clone(&compiler.jobserver_proxy),
+            &*gcx_cell_ptr.cast(),
+            &*arena_ptr.cast(),
+            &*hir_arena_ptr.cast(),
+            f,
+        )
+    };
+
+    if crate::util::should_async_reap(&compiler.sess) {
+        if let Some(reapable) = owned_guard.take() {
+            let send_reapable = crate::util::KfrcReapSend(reapable);
+            crate::util::enqueue_reap(Box::new(move || {
+                let _ = send_reapable;
+            }));
+        }
+    } else {
+        drop(owned_guard);
+    }
+
+    res
 }
 
 /// Runs all analyses that we guarantee to run, even if errors were reported in earlier analyses.
@@ -1127,12 +1164,21 @@ fn run_required_analyses(tcx: TyCtxt<'_>) {
             tcx.ensure_ok().has_ffi_unwind_calls(def_id);
             tcx.ensure_ok().check_liveness(def_id);
 
-            // If we need to codegen, ensure that we emit all errors from
-            // `mir_drops_elaborated_and_const_checked` now, to avoid discovering
-            // them later during codegen.
-            if tcx.sess.opts.output_types.should_codegen()
-                || tcx.hir_body_const_context(def_id).is_some()
+            // KFRC-PATCH: Wave 3 — Respect `-Z no-codegen`, and under `kfrc_dod && --cap-lints=allow`
+            // compute `mir_drops_elaborated_and_const_checked` on demand (when actually reached by
+            // `optimized_mir` / `mono_items` / `encode_mir`) for non-const, non-coroutine functions!
+            let need_eager_drop_elab = if tcx.sess.opts.unstable_opts.kfrc_dod
+                && tcx.sess.opts.lint_cap == Some(rustc_session::lint::Level::Allow)
+                && !tcx.sess.opts.unstable_opts.validate_mir
             {
+                tcx.hir_body_const_context(def_id).is_some()
+                    || tcx.is_coroutine(def_id.to_def_id())
+            } else {
+                (!tcx.sess.opts.unstable_opts.no_codegen
+                    && tcx.sess.opts.output_types.should_codegen())
+                    || tcx.hir_body_const_context(def_id).is_some()
+            };
+            if need_eager_drop_elab {
                 tcx.ensure_ok().mir_drops_elaborated_and_const_checked(def_id);
             }
             if tcx.is_coroutine(def_id.to_def_id()) {
