@@ -101,7 +101,9 @@ mod mode {
         );
 
         // Check that the mode was either uninitialized or was already set to the requested mode.
-        assert!(previous.is_ok() || previous == Err(set));
+        // KFRC-PATCH: In persistent `kfrc-rustc-server` mode, once `DYN_THREAD_SAFE` is enabled
+        // at daemon startup, subsequent `-Z threads=1` requests safely remain in `DYN_THREAD_SAFE`.
+        assert!(previous.is_ok() || previous == Err(set) || previous == Err(DYN_THREAD_SAFE));
     }
 }
 

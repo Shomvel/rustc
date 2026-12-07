@@ -1622,6 +1622,10 @@ pub struct GlobalCtxt<'tcx> {
 
     /// A jobserver reference used to release then acquire a token while waiting on a query.
     pub jobserver_proxy: Arc<Proxy>,
+
+    // KFRC-PATCH: Crate-scoped Data-Oriented Design (DOD) context (SoA CompactTypePool,
+    // BorrowckSemanticFacts, FlatMirStore, ShapeErasureTable, atomic telemetry).
+    pub kfrc_dod: rustc_kfrc_dod::DodCrateContext,
 }
 
 impl<'tcx> GlobalCtxt<'tcx> {
@@ -1849,6 +1853,8 @@ impl<'tcx> TyCtxt<'tcx> {
             alloc_map: interpret::AllocMap::new(),
             current_gcx,
             jobserver_proxy,
+            // KFRC-PATCH: initialize DOD crate context
+            kfrc_dod: rustc_kfrc_dod::DodCrateContext::new(),
         });
 
         // This is a separate function to work around a crash with parallel rustc (#135870)

@@ -441,6 +441,26 @@ impl<'a, 'tcx> Borrows<'a, 'tcx> {
         Borrows { tcx, body, borrow_set, borrows_out_of_scope_at_location }
     }
 
+    // KFRC-PATCH: Zero-borrow trivial Results builder skipping OutOfScopePrecomputer + fixpoint.
+    pub fn new_empty_results(
+        tcx: TyCtxt<'tcx>,
+        body: &'a Body<'tcx>,
+        borrow_set: &'a BorrowSet<'tcx>,
+    ) -> rustc_mir_dataflow::Results<'tcx, Self> {
+        debug_assert_eq!(borrow_set.len(), 0);
+        let analysis = Borrows {
+            tcx,
+            body,
+            borrow_set,
+            borrows_out_of_scope_at_location: FxIndexMap::default(),
+        };
+        let entry_states = rustc_index::IndexVec::from_elem(
+            rustc_index::bit_set::MixedBitSet::new_empty(0),
+            &body.basic_blocks,
+        );
+        rustc_mir_dataflow::Results { analysis, entry_states }
+    }
+
     /// Add all borrows to the kill set, if those borrows are out of scope at `location`.
     /// That means they went out of a nonlexical scope
     fn kill_loans_out_of_scope_at_location(

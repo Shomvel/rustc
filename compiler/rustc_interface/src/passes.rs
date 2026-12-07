@@ -466,6 +466,16 @@ fn early_lint_checks(tcx: TyCtxt<'_>, (): ()) {
         }
     });
 
+    // KFRC-PATCH: Under `--cap-lints=allow` (Cargo dependency builds), all early lints are
+    // capped to Allow and cannot emit warnings or errors. Hard errors (feature gates & bad
+    // unicode identifiers) already ran above, so we can short-circuit the AST lint walk.
+    if sess.opts.unstable_opts.kfrc_dod
+        && sess.opts.lint_cap == Some(rustc_session::lint::Level::Allow)
+    {
+        tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.lint_early_short_circuited);
+        return;
+    }
+
     let lint_store = unerased_lint_store(tcx.sess);
     rustc_lint::check_ast_node(
         sess,
@@ -1159,30 +1169,45 @@ fn analysis(tcx: TyCtxt<'_>, (): ()) {
     }
 
     sess.time("misc_checking_3", || {
+        // KFRC-PATCH: When `--cap-lints=allow` is active, skip pure-diagnostic lint passes
+        // (`check_mod_deathness`, `rustc_lint::check_crate`, `clashing_extern_declarations`,
+        // `check_expectations`) while preserving all hard-error privacy/visibility checks.
+        let skip_pure_lints = sess.opts.unstable_opts.kfrc_dod
+            && sess.opts.lint_cap == Some(rustc_session::lint::Level::Allow);
+        if skip_pure_lints {
+            tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.lint_late_short_circuited);
+        }
+
         parallel!(
             {
                 tcx.ensure_ok().effective_visibilities(());
 
-                parallel!(
-                    {
-                        tcx.par_hir_for_each_module(|module| {
-                            tcx.ensure_ok().check_private_in_public(module)
-                        })
-                    },
-                    {
-                        tcx.par_hir_for_each_module(|module| {
-                            tcx.ensure_ok().check_mod_deathness(module)
-                        });
-                    },
-                    {
-                        sess.time("lint_checking", || {
-                            rustc_lint::check_crate(tcx);
-                        });
-                    },
-                    {
-                        tcx.ensure_ok().clashing_extern_declarations(());
-                    }
-                );
+                if skip_pure_lints {
+                    tcx.par_hir_for_each_module(|module| {
+                        tcx.ensure_ok().check_private_in_public(module)
+                    });
+                } else {
+                    parallel!(
+                        {
+                            tcx.par_hir_for_each_module(|module| {
+                                tcx.ensure_ok().check_private_in_public(module)
+                            })
+                        },
+                        {
+                            tcx.par_hir_for_each_module(|module| {
+                                tcx.ensure_ok().check_mod_deathness(module)
+                            });
+                        },
+                        {
+                            sess.time("lint_checking", || {
+                                rustc_lint::check_crate(tcx);
+                            });
+                        },
+                        {
+                            tcx.ensure_ok().clashing_extern_declarations(());
+                        }
+                    );
+                }
             },
             {
                 sess.time("privacy_checking_modules", || {
@@ -1195,7 +1220,9 @@ fn analysis(tcx: TyCtxt<'_>, (): ()) {
 
         // This check has to be run after all lints are done processing. We don't
         // define a lint filter, as all lint checks should have finished at this point.
-        sess.time("check_lint_expectations", || tcx.ensure_ok().check_expectations(None));
+        if !skip_pure_lints {
+            sess.time("check_lint_expectations", || tcx.ensure_ok().check_expectations(None));
+        }
 
         // This query is only invoked normally if a diagnostic is emitted that needs any
         // diagnostic item. If the crate compiles without checking any diagnostic items,
@@ -1250,23 +1277,81 @@ pub(crate) fn start_codegen<'tcx>(
 
     info!("Pre-codegen\n{:?}", tcx.debug_stats());
 
-    let metadata = rustc_metadata::fs::encode_and_write_metadata(tcx);
-
-    let codegen = tcx.sess.time("codegen_crate", move || {
-        if tcx.sess.opts.unstable_opts.no_codegen || !tcx.sess.opts.output_types.should_codegen() {
-            // Skip crate items and just output metadata in -Z no-codegen mode.
-            tcx.sess.dcx().abort_if_errors();
-
-            // Linker::link will skip join_codegen in case of a CodegenResults Any value.
-            Box::new(CodegenResults {
-                modules: vec![],
-                allocator_module: None,
-                crate_info: CrateInfo::new(tcx, "<dummy cpu>".to_owned()),
-            })
-        } else {
-            codegen_backend.codegen_crate(tcx)
+    // KFRC-PATCH: Decouple `encode_and_write_metadata` from `codegen_crate` when running
+    // in parallel-compiler mode (`-Z threads > 1`): metadata encoding runs concurrently on a
+    // worker thread while the main thread drives `codegen_backend.codegen_crate(tcx)`.
+    let do_codegen =
+        !tcx.sess.opts.unstable_opts.no_codegen && tcx.sess.opts.output_types.should_codegen();
+    let (codegen, metadata) = if tcx.sess.opts.unstable_opts.kfrc_dod
+        && do_codegen
+        && tcx.needs_metadata()
+        && rustc_data_structures::sync::is_dyn_thread_safe()
+    {
+        tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.parallel_meta_codegen_used);
+        // SAFETY: `MainThreadOnly` values are NEVER moved to or accessed from the spawned
+        // metadata worker thread; they are only touched by the calling thread inside `scope`.
+        struct MainThreadOnly<T>(T);
+        unsafe impl<T> Send for MainThreadOnly<T> {}
+        unsafe impl<T> Sync for MainThreadOnly<T> {}
+        impl<T> MainThreadOnly<T> {
+            fn into_inner(self) -> T {
+                self.0
+            }
         }
-    });
+
+        let mut meta_slot: Option<EncodedMetadata> = None;
+        let meta_ref = &mut meta_slot;
+        let mut codegen_slot: Option<Box<dyn Any>> = None;
+        let codegen_slot_wrapped =
+            rustc_data_structures::sync::IntoDynSyncSend(MainThreadOnly(&mut codegen_slot));
+        let backend_wrapped =
+            rustc_data_structures::sync::IntoDynSyncSend(MainThreadOnly(codegen_backend));
+        rustc_data_structures::sync::parallel_guard(|guard| {
+            rustc_data_structures::sync::scope(move |s| {
+                let meta_task = rustc_data_structures::sync::FromDyn::from(move || {
+                    *meta_ref = Some(rustc_metadata::fs::encode_and_write_metadata(tcx));
+                });
+                s.spawn(move |_| {
+                    guard.run(move || meta_task.into_inner()());
+                });
+                let slot = codegen_slot_wrapped;
+                let backend = backend_wrapped;
+                guard.run(move || {
+                    let slot = slot.0.into_inner();
+                    let backend = backend.0.into_inner();
+                    *slot = Some(tcx.sess.time("codegen_crate", move || {
+                        backend.codegen_crate(tcx)
+                    }));
+                });
+            });
+        });
+        (codegen_slot.unwrap(), meta_slot.unwrap())
+    } else {
+        let metadata = rustc_metadata::fs::encode_and_write_metadata(tcx);
+
+        let codegen = tcx.sess.time("codegen_crate", move || {
+            if !do_codegen {
+                // Skip crate items and just output metadata in -Z no-codegen mode.
+                tcx.sess.dcx().abort_if_errors();
+
+                // Linker::link will skip join_codegen in case of a CodegenResults Any value.
+                Box::new(CodegenResults {
+                    modules: vec![],
+                    allocator_module: None,
+                    crate_info: CrateInfo::new(tcx, "<dummy cpu>".to_owned()),
+                })
+            } else {
+                codegen_backend.codegen_crate(tcx)
+            }
+        });
+        (codegen, metadata)
+    };
+
+    // KFRC-PATCH: Optional DOD telemetry summary (`-Z kfrc-dod-stats` or `KFRC_DOD_STATS=1`).
+    if tcx.sess.opts.unstable_opts.kfrc_dod_stats || env::var_os("KFRC_DOD_STATS").is_some() {
+        let crate_name = tcx.crate_name(LOCAL_CRATE);
+        eprintln!("{}", tcx.kfrc_dod.telemetry.format_summary(crate_name.as_str()));
+    }
 
     info!("Post-codegen\n{:?}", tcx.debug_stats());
 

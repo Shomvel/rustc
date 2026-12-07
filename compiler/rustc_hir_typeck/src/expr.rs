@@ -26,7 +26,7 @@ use rustc_infer::infer::{self, DefineOpaqueTypes, InferOk, RegionVariableOrigin}
 use rustc_infer::traits::query::NoSolution;
 use rustc_middle::ty::adjustment::{Adjust, Adjustment, AllowTwoPhase};
 use rustc_middle::ty::error::{ExpectedFound, TypeError};
-use rustc_middle::ty::{self, AdtKind, GenericArgsRef, Ty, TypeVisitableExt};
+use rustc_middle::ty::{self, AdtKind, GenericArgsRef, Ty, TyCtxt, TypeVisitableExt};
 use rustc_middle::{bug, span_bug};
 use rustc_session::errors::ExprParenthesesNeeded;
 use rustc_session::parse::feature_err;
@@ -1681,6 +1681,20 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 .to_option(self)
                 .and_then(|uty| self.try_structurally_resolve_type(expr.span, uty).builtin_index())
                 .unwrap_or_else(|| self.next_ty_var(expr.span));
+
+            // KFRC-PATCH: Topic E — Pure-Literal Static Table Fast Path (`LiteralTable`).
+            // Bypasses `CoerceMany`, `InferTy` allocation, and per-element coercion for large
+            // (>= 64 elements) pure-literal arrays/tuples (e.g. `unicode-segmentation` tables).
+            // Strictly two-phase: any mismatch or out-of-range literal falls back with 0 mutation.
+            if self.tcx.sess.opts.unstable_opts.kfrc_dod
+                && args.len() >= 64
+                && self.try_check_literal_table_array(args, coerce_to)
+            {
+                let array_len = args.len() as u64;
+                self.suggest_array_len(expr, array_len);
+                return Ty::new_array(self.tcx, coerce_to, array_len);
+            }
+
             let mut coerce = CoerceMany::with_capacity(coerce_to, args.len());
 
             for e in args {
@@ -1695,6 +1709,157 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let array_len = args.len() as u64;
         self.suggest_array_len(expr, array_len);
         Ty::new_array(self.tcx, element_ty, array_len)
+    }
+
+    // KFRC-PATCH: Two-phase pure-literal table validator & batch `TypeckResults` writer.
+    fn try_check_literal_table_array(
+        &self,
+        args: &'tcx [hir::Expr<'tcx>],
+        elem_ty: Ty<'tcx>,
+    ) -> bool {
+        let tcx = self.tcx;
+        if elem_ty.has_infer() || elem_ty.has_placeholders() || elem_ty.references_error() {
+            return false;
+        }
+        let ptr_bits = tcx.data_layout.pointer_size().bits() as u32;
+
+        fn is_supported_table_ty<'tcx>(ty: Ty<'tcx>) -> bool {
+            match ty.kind() {
+                ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) => true,
+                ty::Adt(adt, gargs) => {
+                    adt.is_enum() && adt.did().is_local() && gargs.is_empty()
+                }
+                ty::Tuple(elems) => elems.len() <= 8 && elems.iter().all(is_supported_table_ty),
+                _ => false,
+            }
+        }
+
+        if !is_supported_table_ty(elem_ty) {
+            return false;
+        }
+
+        fn validate_elem<'tcx>(
+            tcx: TyCtxt<'tcx>,
+            ptr_bits: u32,
+            expr: &'tcx hir::Expr<'tcx>,
+            ty: Ty<'tcx>,
+        ) -> bool {
+            match (expr.kind, ty.kind()) {
+                (hir::ExprKind::Lit(lit), ty::Bool) => matches!(lit.node, ast::LitKind::Bool(_)),
+                (hir::ExprKind::Lit(lit), ty::Char) => matches!(lit.node, ast::LitKind::Char(_)),
+                (hir::ExprKind::Lit(lit), ty::Uint(u)) => match lit.node {
+                    ast::LitKind::Byte(_) => *u == ty::UintTy::U8,
+                    ast::LitKind::Int(v, suffix) => {
+                        let suffix_ok = match suffix {
+                            ast::LitIntType::Unsuffixed => true,
+                            ast::LitIntType::Unsigned(su) => {
+                                matches!(
+                                    (su, u),
+                                    (ast::UintTy::U8, ty::UintTy::U8)
+                                        | (ast::UintTy::U16, ty::UintTy::U16)
+                                        | (ast::UintTy::U32, ty::UintTy::U32)
+                                        | (ast::UintTy::U64, ty::UintTy::U64)
+                                        | (ast::UintTy::U128, ty::UintTy::U128)
+                                        | (ast::UintTy::Usize, ty::UintTy::Usize)
+                                )
+                            }
+                            ast::LitIntType::Signed(_) => false,
+                        };
+                        if !suffix_ok {
+                            return false;
+                        }
+                        let bits = u.bit_width().map_or(ptr_bits, |b| b as u32);
+                        let max = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                        v.get() <= max
+                    }
+                    _ => false,
+                },
+                (hir::ExprKind::Lit(lit), ty::Int(i)) => match lit.node {
+                    ast::LitKind::Int(v, suffix) => {
+                        let suffix_ok = match suffix {
+                            ast::LitIntType::Unsuffixed => true,
+                            ast::LitIntType::Signed(si) => {
+                                matches!(
+                                    (si, i),
+                                    (ast::IntTy::I8, ty::IntTy::I8)
+                                        | (ast::IntTy::I16, ty::IntTy::I16)
+                                        | (ast::IntTy::I32, ty::IntTy::I32)
+                                        | (ast::IntTy::I64, ty::IntTy::I64)
+                                        | (ast::IntTy::I128, ty::IntTy::I128)
+                                        | (ast::IntTy::Isize, ty::IntTy::Isize)
+                                )
+                            }
+                            ast::LitIntType::Unsigned(_) => false,
+                        };
+                        if !suffix_ok {
+                            return false;
+                        }
+                        let bits = i.bit_width().map_or(ptr_bits, |b| b as u32);
+                        let max = (1u128 << (bits - 1)) - 1;
+                        v.get() <= max
+                    }
+                    _ => false,
+                },
+                (hir::ExprKind::Path(QPath::Resolved(None, path)), ty::Adt(adt, gargs))
+                    if adt.is_enum() && gargs.is_empty() =>
+                {
+                    if !path.segments.iter().all(|s| s.args.is_none()) {
+                        return false;
+                    }
+                    match path.res {
+                        Res::Def(
+                            DefKind::Ctor(hir::def::CtorOf::Variant, CtorKind::Const),
+                            ctor_did,
+                        ) => {
+                            let variant_did = tcx.parent(ctor_did);
+                            tcx.parent(variant_did) == adt.did()
+                        }
+                        _ => false,
+                    }
+                }
+                (hir::ExprKind::Tup(sub_exprs), ty::Tuple(sub_tys))
+                    if sub_exprs.len() == sub_tys.len() =>
+                {
+                    sub_exprs
+                        .iter()
+                        .zip(sub_tys.iter())
+                        .all(|(se, st)| validate_elem(tcx, ptr_bits, se, st))
+                }
+                _ => false,
+            }
+        }
+
+        // Phase 1: Pure read-only validation of every element (zero mutation on fallback).
+        if !args.iter().all(|e| validate_elem(tcx, ptr_bits, e, elem_ty)) {
+            return false;
+        }
+
+        // Phase 2: Batch-populate `typeck_results.node_types` under a single borrow.
+        fn write_elem_tys<'tcx>(
+            typeck: &mut ty::TypeckResults<'tcx>,
+            expr: &'tcx hir::Expr<'tcx>,
+            ty: Ty<'tcx>,
+        ) {
+            typeck.node_types_mut().insert(expr.hir_id, ty);
+            if let (hir::ExprKind::Tup(sub_exprs), ty::Tuple(sub_tys)) = (expr.kind, ty.kind()) {
+                for (se, st) in sub_exprs.iter().zip(sub_tys.iter()) {
+                    write_elem_tys(typeck, se, st);
+                }
+            }
+        }
+
+        {
+            let mut typeck = self.typeck_results.borrow_mut();
+            for e in args {
+                write_elem_tys(&mut typeck, e, elem_ty);
+            }
+        }
+
+        tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.literal_table_fast_hits);
+        tcx.kfrc_dod
+            .telemetry
+            .add(&tcx.kfrc_dod.telemetry.literal_table_elems_fast, args.len() as u64);
+        true
     }
 
     fn suggest_array_len(&self, expr: &'tcx hir::Expr<'tcx>, array_len: u64) {

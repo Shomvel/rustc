@@ -820,6 +820,33 @@ fn get_metadata_section<'p>(
     cfg_version: &'static str,
     crate_name: Option<Symbol>,
 ) -> Result<MetadataBlob, MetadataError<'p>> {
+    // KFRC-PATCH: Topics A & G — Zero-copy in-memory `.rmeta` pipe & process-global
+    // `PersistentMetadataCache` (eliminates repeated `libcore`/`liballoc`/`libstd` and
+    // upstream `.rlib` ar-unpacking & validation in `kfrc-rustc-server` mode).
+    let server_active = std::env::var_os("KFRC_SERVER_ACTIVE").is_some();
+    if server_active {
+        if let Some(inmem) = rustc_middle::rustc_kfrc_dod::global_inmem_rmeta().lookup(filename) {
+            let slice = rustc_data_structures::owned_slice::slice_owned(inmem, |b| &b[..]);
+            if let Ok(blob) = MetadataBlob::new(slice) {
+                return Ok(blob);
+            }
+        }
+        if let Some(cache_key) = rustc_middle::rustc_kfrc_dod::MetadataCacheKey::from_path(
+            filename,
+            &target.llvm_target,
+            cfg_version,
+        ) {
+            if let Some(cached) =
+                rustc_middle::rustc_kfrc_dod::global_metadata_cache().get(&cache_key)
+            {
+                let slice = rustc_data_structures::owned_slice::slice_owned(cached, |b| &b[..]);
+                if let Ok(blob) = MetadataBlob::new(slice) {
+                    return Ok(blob);
+                }
+            }
+        }
+    }
+
     if !filename.exists() {
         return Err(MetadataError::NotPresent(filename));
     }
@@ -916,6 +943,18 @@ fn get_metadata_section<'p>(
     match blob.check_compatibility(cfg_version) {
         Ok(()) => {
             debug!("metadata blob read okay");
+            // KFRC-PATCH: Populate process-global `PersistentMetadataCache` in server mode.
+            if server_active {
+                if let Some(cache_key) = rustc_middle::rustc_kfrc_dod::MetadataCacheKey::from_path(
+                    filename,
+                    &target.llvm_target,
+                    cfg_version,
+                ) {
+                    let arc_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(&blob[..]);
+                    rustc_middle::rustc_kfrc_dod::global_metadata_cache()
+                        .insert(cache_key, arc_bytes);
+                }
+            }
             Ok(blob)
         }
         Err(None) => Err(MetadataError::LoadFailure(format!(

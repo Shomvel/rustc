@@ -78,6 +78,8 @@ mod borrow_set;
 mod borrowck_errors;
 mod constraints;
 mod dataflow;
+// KFRC-PATCH: DOD Layer-0 borrowck fast-path & golden semantic fact emitter
+mod kfrc_fast;
 mod def_use;
 mod diagnostics;
 mod handle_placeholders;
@@ -119,7 +121,7 @@ fn mir_borrowck(
     def: LocalDefId,
 ) -> Result<&FxIndexMap<LocalDefId, ty::DefinitionSiteHiddenType<'_>>, ErrorGuaranteed> {
     assert!(!tcx.is_typeck_child(def.to_def_id()));
-    let (input_body, _) = tcx.mir_promoted(def);
+    let (input_body, promoted) = tcx.mir_promoted(def);
     debug!("run query mir_borrowck: {}", tcx.def_path_str(def));
 
     let input_body: &Body<'_> = &input_body.borrow();
@@ -130,7 +132,14 @@ fn mir_borrowck(
         debug!("Skipping borrowck because of injected body");
         let opaque_types = Default::default();
         Ok(tcx.arena.alloc(opaque_types))
+    } else if kfrc_fast::try_pure_value_borrowck_fast_path(tcx, def, input_body, &promoted.borrow()) {
+        // KFRC-PATCH: Layer-0 zero-borrow pure-value fast path cleared!
+        let opaque_types = Default::default();
+        Ok(tcx.arena.alloc(opaque_types))
     } else {
+        if tcx.sess.opts.unstable_opts.kfrc_dod {
+            tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.borrowck_fallback_count);
+        }
         let mut root_cx = BorrowCheckRootCtxt::new(tcx, def, None);
         root_cx.do_mir_borrowck();
         root_cx.finalize()
@@ -574,6 +583,11 @@ fn borrowck_check_region_constraints<'tcx>(
         used_mut_upvars: mbcx.used_mut_upvars,
     };
 
+    // KFRC-PATCH: Emit DOD BorrowckSemanticFacts for zero-copy `kfrc-cfg` backend consumption.
+    if kfrc_fast::should_emit_borrowck_facts(tcx) {
+        kfrc_fast::emit_borrowck_semantic_facts(tcx, def, body, borrow_set.len() == 0, false);
+    }
+
     if let Some(consumer) = &mut root_cx.consumer {
         consumer.insert_body(
             def,
@@ -603,11 +617,18 @@ fn get_flow_results<'a, 'tcx>(
 ) -> Results<'tcx, Borrowck<'a, 'tcx>> {
     // We compute these three analyses individually, but them combine them into
     // a single results so that `mbcx` can visit them all together.
-    let borrows = Borrows::new(tcx, body, regioncx, borrow_set).iterate_to_fixpoint(
-        tcx,
-        body,
-        Some("borrowck"),
-    );
+    // KFRC-PATCH: When `borrow_set` is empty (0 borrows in body), skip `OutOfScopePrecomputer`
+    // and the `Borrows` fixpoint iteration completely — an empty domain has trivial empty states.
+    let borrows = if tcx.sess.opts.unstable_opts.kfrc_dod && borrow_set.len() == 0 {
+        tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.borrowck_zero_borrows_skips);
+        Borrows::new_empty_results(tcx, body, borrow_set)
+    } else {
+        Borrows::new(tcx, body, regioncx, borrow_set).iterate_to_fixpoint(
+            tcx,
+            body,
+            Some("borrowck"),
+        )
+    };
     let uninits = MaybeUninitializedPlaces::new(tcx, body, move_data).iterate_to_fixpoint(
         tcx,
         body,

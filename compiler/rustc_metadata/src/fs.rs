@@ -108,6 +108,18 @@ pub fn encode_and_write_metadata(tcx: TyCtxt<'_>) -> EncodedMetadata {
                 tcx.dcx().emit_fatal(FailedCreateEncodedMetadata { err });
             });
 
+    // KFRC-PATCH: Topic G — Publish encoded `.rmeta` directly to process-global in-memory
+    // registry when running inside `kfrc-rustc-server` so downstream crates skip disk I/O.
+    if tcx.needs_metadata() && std::env::var_os("KFRC_SERVER_ACTIVE").is_some() {
+        if let OutFileName::Real(ref path) = out_filename {
+            let full = metadata.full();
+            if !full.is_empty() {
+                let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(full);
+                rustc_middle::rustc_kfrc_dod::global_inmem_rmeta().publish(path.clone(), bytes);
+            }
+        }
+    }
+
     metadata
 }
 

@@ -1118,11 +1118,26 @@ fn should_encode_mir(
         // Full-fledged functions + closures
         DefKind::AssocFn | DefKind::Fn | DefKind::Closure => {
             let generics = tcx.generics_of(def_id);
+            let needs_mono = generics.requires_monomorphization(tcx);
+            // KFRC-PATCH: `-Z kfrc-lean-rmeta` skips encoding MIR for non-generic functions
+            // that are not explicitly annotated `#[inline]` / `#[inline(always)]`.
+            let inlinable = if tcx.sess.opts.unstable_opts.kfrc_lean_rmeta && !needs_mono {
+                let inline = tcx.codegen_fn_attrs(def_id).inline;
+                let keep = matches!(
+                    inline,
+                    rustc_hir::attrs::InlineAttr::Hint | rustc_hir::attrs::InlineAttr::Always
+                );
+                if !keep && tcx.cross_crate_inlinable(def_id) {
+                    tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.lean_rmeta_mir_skipped);
+                }
+                keep
+            } else {
+                tcx.cross_crate_inlinable(def_id)
+            };
             let opt = tcx.sess.opts.unstable_opts.always_encode_mir
                 || (tcx.sess.opts.output_types.should_codegen()
                     && reachable_set.contains(&def_id)
-                    && (generics.requires_monomorphization(tcx)
-                        || tcx.cross_crate_inlinable(def_id)));
+                    && (needs_mono || inlinable));
             // The function has a `const` modifier or is in a `const trait`.
             let is_const_fn = tcx.is_const_fn(def_id.to_def_id());
             (is_const_fn, opt)

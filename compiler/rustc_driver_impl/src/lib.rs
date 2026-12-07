@@ -83,6 +83,8 @@ macro do_not_use_safe_print($($t:tt)*) {
 use {do_not_use_print as print, do_not_use_print as println};
 
 pub mod args;
+// KFRC-PATCH: Topic A — persistent compilation server (`rustc --kfrc-server <sock>`)
+mod kfrc_server;
 pub mod pretty;
 #[macro_use]
 mod print;
@@ -1631,8 +1633,13 @@ pub fn main() -> ! {
     install_ice_hook(DEFAULT_BUG_REPORT_URL, |_| ());
     install_ctrlc_handler();
 
-    let exit_code =
-        catch_with_exit_code(|| run_compiler(&args::raw_args(&early_dcx), &mut callbacks));
+    let raw = args::raw_args(&early_dcx);
+    // KFRC-PATCH: Persistent compilation daemon mode (`rustc --kfrc-server <socket_path>`).
+    if raw.len() == 3 && raw[1] == "--kfrc-server" {
+        kfrc_server::run_server(&raw[2]);
+    }
+
+    let exit_code = catch_with_exit_code(|| run_compiler(&raw, &mut callbacks));
 
     if let Some(format) = callbacks.time_passes {
         let end_rss = get_resident_set_size();

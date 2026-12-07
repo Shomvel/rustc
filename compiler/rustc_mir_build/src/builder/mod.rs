@@ -1021,13 +1021,18 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     local: ty::CAPTURE_STRUCT_LOCAL,
                     projection: tcx.mk_place_elems(&projs),
                 };
-                self.var_debug_info.push(VarDebugInfo {
-                    name,
-                    source_info: SourceInfo::outermost(captured_place.var_ident.span),
-                    value: VarDebugInfoContents::Place(use_place),
-                    composite: None,
-                    argument_index: None,
-                });
+                // KFRC-PATCH: Skip VarDebugInfo when debuginfo=0 and --cap-lints=allow
+                if self.should_emit_var_debug_info() {
+                    self.var_debug_info.push(VarDebugInfo {
+                        name,
+                        source_info: SourceInfo::outermost(captured_place.var_ident.span),
+                        value: VarDebugInfoContents::Place(use_place),
+                        composite: None,
+                        argument_index: None,
+                    });
+                } else {
+                    self.tcx.kfrc_dod.telemetry.inc(&self.tcx.kfrc_dod.telemetry.var_debug_info_skipped);
+                }
 
                 let capture = Capture { captured_place, use_place, mutability };
                 (var_id, capture)
@@ -1054,13 +1059,18 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             if let Some(ref pat) = param.pat
                 && let Some(name) = pat.simple_ident()
             {
-                self.var_debug_info.push(VarDebugInfo {
-                    name,
-                    source_info,
-                    value: VarDebugInfoContents::Place(arg_local.into()),
-                    composite: None,
-                    argument_index: Some(argument_index as u16 + 1),
-                });
+                // KFRC-PATCH: Skip VarDebugInfo when debuginfo=0 and --cap-lints=allow
+                if self.should_emit_var_debug_info() {
+                    self.var_debug_info.push(VarDebugInfo {
+                        name,
+                        source_info,
+                        value: VarDebugInfoContents::Place(arg_local.into()),
+                        composite: None,
+                        argument_index: Some(argument_index as u16 + 1),
+                    });
+                } else {
+                    self.tcx.kfrc_dod.telemetry.inc(&self.tcx.kfrc_dod.telemetry.var_debug_info_skipped);
+                }
             }
         }
 

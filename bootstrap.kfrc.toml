@@ -1,0 +1,29 @@
+# Template bootstrap config for Shomvel/rustc DOD deep fork.
+# Copy to `bootstrap.toml` and adjust `llvm-config` for your platform
+# (or set `llvm.download-ci-llvm = false` and build LLVM from source).
+
+change-id = "ignore"
+
+[llvm]
+download-ci-llvm = false
+link-shared = true
+
+[build]
+docs = false
+extended = false
+submodules = false
+
+[rust]
+channel = "dev"
+optimize = true
+debug-assertions = false
+overflow-checks = false
+debuginfo-level = 0
+debuginfo-level-std = 0
+incremental = true
+lld = false
+download-rustc = false
+
+[target.aarch64-apple-darwin]
+llvm-config = "/opt/homebrew/opt/llvm@21/bin/llvm-config"
+llvm-has-rust-patches = false

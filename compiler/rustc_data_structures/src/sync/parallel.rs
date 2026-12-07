@@ -160,10 +160,15 @@ fn par_slice<I: DynSend>(
         }
     }
 
+    // KFRC-PATCH: Adaptive chunked scheduling (4 chunks per thread, min 4 items for medium crates)
+    // eliminates fine-grained Rayon work-stealing thrash and sharded mutex ping-pong.
+    let threads = rustc_thread_pool::current_num_threads().max(1);
+    let target_chunks = (threads * 4).max(16);
+    let min_chunk = if items.len() >= 32 { 4 } else { 1 };
     let state = State {
         for_each: FromDyn::from(for_each),
         guard,
-        group: std::cmp::max(items.len() / 128, 1),
+        group: std::cmp::max(items.len() / target_chunks, min_chunk),
     };
     par_rec(items, &state)
 }

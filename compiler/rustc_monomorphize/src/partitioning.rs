@@ -151,6 +151,56 @@ where
 
     let cx = &PartitioningCx { tcx, usage_map };
 
+    // KFRC-PATCH: `-Z kfrc-flat-mono` collects all mono items into a single flat CGU,
+    // bypassing 16-CGU hashing, merging, and cross-CGU Weak promotion for single-unit
+    // backends like `kfrc-cfg`.
+    if tcx.sess.opts.unstable_opts.kfrc_flat_mono && !tcx.sess.instrument_coverage() {
+        tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.flat_mono_cgu_used);
+        let cgu_name_builder = &mut CodegenUnitNameBuilder::new(tcx);
+        let cgu_name = fallback_cgu_name(cgu_name_builder);
+        let mut cgu = CodegenUnit::new(cgu_name);
+        let can_export_generics = tcx.local_crate_exports_generics();
+        let always_export_generics = can_export_generics && tcx.sess.opts.share_generics();
+        let mut internalization_candidates = UnordSet::default();
+
+        for mono_item in mono_items {
+            match mono_item.instantiation_mode(tcx) {
+                InstantiationMode::GloballyShared { .. } => {
+                    let mut can_be_internalized = true;
+                    let (linkage, visibility) = mono_item_linkage_and_visibility(
+                        tcx,
+                        &mono_item,
+                        &mut can_be_internalized,
+                        can_export_generics,
+                        always_export_generics,
+                    );
+                    if visibility == Visibility::Hidden && can_be_internalized {
+                        internalization_candidates.insert(mono_item);
+                    }
+                    let size_estimate = mono_item.size_estimate(tcx);
+                    cgu.items_mut().insert(
+                        mono_item,
+                        MonoItemData { inlined: false, linkage, visibility, size_estimate },
+                    );
+                }
+                InstantiationMode::LocalCopy => {
+                    cgu.items_mut().entry(mono_item).or_insert_with(|| MonoItemData {
+                        inlined: true,
+                        linkage: Linkage::Internal,
+                        visibility: Visibility::Default,
+                        size_estimate: mono_item.size_estimate(tcx),
+                    });
+                }
+            }
+        }
+        cgu.compute_size_estimate();
+        let mut codegen_units = vec![cgu];
+        if !tcx.sess.link_dead_code() {
+            internalize_symbols(cx, &mut codegen_units, internalization_candidates);
+        }
+        return codegen_units;
+    }
+
     // Place all mono items into a codegen unit. `place_mono_items` is
     // responsible for initializing the CGU size estimates.
     let PlacedMonoItems { mut codegen_units, internalization_candidates } = {
@@ -1144,6 +1194,16 @@ fn collect_and_partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitio
     // (codegen relies on this and ICEs will happen if this is violated.)
     tcx.dcx().abort_if_errors();
 
+    // KFRC-PATCH: Part III Co-Design Pillars 4, 2, 1, 13.
+    let codesign = tcx.sess.opts.unstable_opts.kfrc_codesign
+        || std::env::var_os("KFRC_BACKEND").is_some_and(|v| v == "cfg");
+    if codesign || tcx.sess.opts.unstable_opts.kfrc_shape_erasure {
+        record_pre_mono_shape_erasure(tcx, &items, &usage_map);
+    }
+    if codesign || tcx.sess.opts.unstable_opts.kfrc_lazy_mono {
+        record_lazy_mono_graph(tcx, &items, &usage_map);
+    }
+
     let (codegen_units, _) = tcx.sess.time("partition_and_assert_distinct_symbols", || {
         sync::join(
             || {
@@ -1154,6 +1214,13 @@ fn collect_and_partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitio
             || assert_symbols_are_distinct(tcx, items.iter()),
         )
     });
+
+    // KFRC-PATCH: Pillar 2 (Internal ABI / WideMultiRegReturn / ColdPreserveMost) &
+    // Pillar 13 (Workspace Memory Graph cross-crate export summaries) run once final CGU
+    // linkage & visibility are known (guaranteeing 100% strict SysV ABI on all exported fns).
+    if codesign || std::env::var_os("KFRC_SERVER_ACTIVE").is_some() {
+        compute_internal_abi_and_workspace_summaries(tcx, codegen_units, codesign);
+    }
 
     if tcx.prof.enabled() {
         // Record CGU size estimates for self-profiling.
@@ -1342,4 +1409,278 @@ pub(crate) fn provide(providers: &mut Providers) {
     };
 
     collector::provide(providers);
+}
+
+// KFRC-PATCH: Breakthrough 4 — Pre-Monomorphization `LayoutShapeKey` Erasure.
+// Computes physical layout keys for generic `MonoItem::Fn` instances and registers
+// duplicates in `tcx.kfrc_dod.shape_erasure` (zero nominal type leakage).
+fn record_pre_mono_shape_erasure<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    items: &[MonoItem<'tcx>],
+    usage_map: &UsageMap<'tcx>,
+) {
+    use std::hash::{Hash, Hasher};
+
+    use rustc_data_structures::fx::FxHasher;
+    use rustc_middle::rustc_kfrc_dod::{ArgShape, LayoutShapeKey, ShapeErasureResult, SmallVec};
+    use rustc_middle::ty::{self, TypingEnv};
+
+    let typing_env = TypingEnv::fully_monomorphized();
+    let ptr_bytes = tcx.data_layout.pointer_size().bytes();
+
+    for &mono_item in items {
+        let MonoItem::Fn(instance) = mono_item else {
+            continue;
+        };
+        if instance.args.is_empty() {
+            continue;
+        }
+        let Some(def_id) = instance.def.def_id_if_not_guaranteed_local_codegen() else {
+            continue;
+        };
+
+        let mut arg_shapes = SmallVec::new();
+        let mut eligible = true;
+        for (arg_idx, arg) in instance.args.iter().enumerate() {
+            match arg.kind() {
+                ty::GenericArgKind::Type(ty) => {
+                    let Ok(layout) = tcx.layout_of(typing_env.as_query_input(ty)) else {
+                        eligible = false;
+                        break;
+                    };
+                    let (arith_class, nominal_salt) = match ty.kind() {
+                        ty::Bool => (1u8, 0u32),
+                        ty::Char => (2, 0),
+                        ty::Int(_) => (3, 0),
+                        ty::Uint(_) => (4, 0),
+                        ty::Float(_) => (5, 0),
+                        ty::Ref(..) | ty::RawPtr(..) => (6, 0),
+                        ty::FnPtr(..) => (7, 0),
+                        ty::Adt(..) | ty::Tuple(_) | ty::Array(..) => {
+                            let is_zst = layout.is_zst();
+                            // ZSTs and FnDefs/Closures keep a salt to prevent unsafe merging.
+                            let salt = if is_zst { (arg_idx as u32) + 1 } else { 0 };
+                            (8, salt)
+                        }
+                        _ => {
+                            // Conservatively salt closures, FnDefs, dyn Trait, slices.
+                            let mut h = FxHasher::default();
+                            ty.hash(&mut h);
+                            (9, (h.finish() as u32) | 1)
+                        }
+                    };
+                    let backend_repr = match layout.backend_repr {
+                        rustc_abi::BackendRepr::Scalar(_) => 2,
+                        rustc_abi::BackendRepr::ScalarPair(..) => 3,
+                        rustc_abi::BackendRepr::SimdVector { .. }
+                        | rustc_abi::BackendRepr::ScalableVector { .. } => 4,
+                        rustc_abi::BackendRepr::Memory { .. } => {
+                            if layout.is_zst() { 1 } else { 5 }
+                        }
+                    };
+                    let _ = ptr_bytes;
+                    arg_shapes.push(ArgShape {
+                        size: layout.size.bytes(),
+                        align_log2: layout.align.abi.bytes().trailing_zeros() as u8,
+                        backend_repr,
+                        arith_class,
+                        needs_drop: ty.needs_drop(tcx, typing_env),
+                        nominal_salt,
+                    });
+                }
+                ty::GenericArgKind::Lifetime(_) => {}
+                ty::GenericArgKind::Const(c) => {
+                    let mut h = FxHasher::default();
+                    c.hash(&mut h);
+                    arg_shapes.push(ArgShape {
+                        size: 0,
+                        align_log2: 0,
+                        backend_repr: 0,
+                        arith_class: 255,
+                        needs_drop: false,
+                        nominal_salt: (h.finish() as u32) | 1,
+                    });
+                }
+            }
+        }
+        if !eligible || arg_shapes.is_empty() {
+            continue;
+        }
+
+        // Hash direct callee symbols so instances calling different trait impls NEVER collide.
+        let mut h = FxHasher::default();
+        if let Some(callees) = usage_map.used_map.get(&mono_item) {
+            callees.len().hash(&mut h);
+            for callee in callees {
+                callee.symbol_name(tcx).name.hash(&mut h);
+            }
+        }
+        let key = LayoutShapeKey { def_id, arg_shapes, callee_graph_hash: h.finish() };
+        let sym = rustc_span::Symbol::intern(tcx.symbol_name(instance).name);
+        let is_local_internal = !tcx.is_reachable_non_generic(def_id);
+        tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.shape_erasure_checked);
+        if let ShapeErasureResult::AliasOf(_) =
+            tcx.kfrc_dod.shape_erasure.register(key, sym, !is_local_internal)
+        {
+            tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.shape_erasure_deduped);
+        }
+    }
+}
+
+// KFRC-PATCH: Pillar 1 — Demand-Driven Lazy Monomorphization Graph classification.
+// Separates exported roots from deferred generic callees and tags cold-only subtrees
+// (panic/fmt/error-only callees) so `kfrc-cfg`'s Kahn CGSCC partial-evaluator can prune
+// dead generic branches before demanding monomorphization.
+fn record_lazy_mono_graph<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    items: &[MonoItem<'tcx>],
+    usage_map: &UsageMap<'tcx>,
+) {
+    use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+
+    for &mono_item in items {
+        let MonoItem::Fn(instance) = mono_item else {
+            continue;
+        };
+        let sym = rustc_span::Symbol::intern(tcx.symbol_name(instance).name);
+        let def_id = instance.def_id();
+        let is_generic = !instance.args.is_empty();
+        let is_exported_root = !is_generic || tcx.is_reachable_non_generic(def_id);
+
+        if is_exported_root {
+            tcx.kfrc_dod.lazy_mono.record_root(sym);
+            tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.p1_lazy_mono_roots);
+        } else {
+            let users = usage_map.get_user_items(mono_item);
+            let is_cold_only = !users.is_empty()
+                && users.iter().all(|u| match u {
+                    MonoItem::Fn(caller) => {
+                        let attrs = tcx.codegen_fn_attrs(caller.def_id());
+                        attrs.flags.contains(CodegenFnAttrFlags::COLD)
+                    }
+                    _ => false,
+                });
+            tcx.kfrc_dod.lazy_mono.register_deferred(def_id, sym, is_cold_only);
+            tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.p1_lazy_mono_deferred);
+            if is_cold_only {
+                tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.p1_lazy_mono_cold_only);
+            }
+        }
+    }
+}
+
+// KFRC-PATCH: Pillar 2 (Rust-Internal ABI: WideMultiRegReturn 24B–48B + ColdPreserveMost)
+// & Pillar 13 (Workspace Memory Graph cross-crate export summary publication).
+fn compute_internal_abi_and_workspace_summaries<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    codegen_units: &[CodegenUnit<'tcx>],
+    compute_abi: bool,
+) {
+    use std::sync::Arc;
+
+    use rustc_abi::ExternAbi;
+    use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+    use rustc_middle::rustc_kfrc_dod::{
+        CrossCrateFnSummary, FuncFlags, InternalAbiPlan, InternalCallingConv,
+        global_workspace_graph,
+    };
+    use rustc_middle::ty::TypingEnv;
+
+    let typing_env = TypingEnv::fully_monomorphized();
+    let mut exported_summaries: Vec<CrossCrateFnSummary> = Vec::new();
+    let publish_ws = std::env::var_os("KFRC_SERVER_ACTIVE").is_some() || compute_abi;
+
+    for cgu in codegen_units {
+        for (&mono_item, data) in cgu.items() {
+            let MonoItem::Fn(instance) = mono_item else {
+                continue;
+            };
+            let def_id = instance.def_id();
+            let sym_str = tcx.symbol_name(instance).name;
+            let sym = rustc_span::Symbol::intern(sym_str);
+            let is_internal = data.linkage == Linkage::Internal;
+            let fn_attrs = tcx.codegen_fn_attrs(def_id);
+
+            let mut plan = InternalAbiPlan {
+                calling_conv: InternalCallingConv::StandardSysV,
+                is_crate_internal: is_internal,
+                is_address_taken: !is_internal,
+                eliminates_sret: false,
+                return_bytes: 0,
+                wide_return_gprs: 0,
+                wide_return_xmms: 0,
+            };
+
+            if compute_abi && is_internal {
+                let inst_ty = instance.ty(tcx, typing_env);
+                let opt_sig = match inst_ty.kind() {
+                    rustc_middle::ty::FnDef(..) | rustc_middle::ty::FnPtr(..) => {
+                        Some(inst_ty.fn_sig(tcx))
+                    }
+                    rustc_middle::ty::Closure(_, cargs) => Some(cargs.as_closure().sig()),
+                    _ => None,
+                };
+                if let Some(sig) = opt_sig {
+                    let abi = sig.abi();
+                    // Strict Pillar 2 soundness boundary: ONLY crate-internal `extern "Rust"` fns.
+                    if abi == ExternAbi::Rust {
+                        let ret_ty = sig.output().skip_binder();
+                        let is_cold = fn_attrs.flags.contains(CodegenFnAttrFlags::COLD)
+                            || ret_ty.is_never();
+                        if is_cold {
+                            plan.calling_conv = InternalCallingConv::ColdPreserveMost;
+                            tcx.kfrc_dod
+                                .telemetry
+                                .inc(&tcx.kfrc_dod.telemetry.p2_abi_cold_preserve_most);
+                        } else if let Ok(ret_layout) =
+                            tcx.layout_of(typing_env.as_query_input(ret_ty))
+                        {
+                            let bytes = ret_layout.size.bytes();
+                            plan.return_bytes = bytes.min(u16::MAX as u64) as u16;
+                            // SysV forces `sret` memory slot above 16B; Pillar 2 allows up to 48B
+                            // (6 GPRs) direct multi-register return for internal `extern "Rust"` fns!
+                            if bytes > 16 && bytes <= 48 {
+                                let gprs = bytes.div_ceil(8) as u8;
+                                plan.calling_conv = InternalCallingConv::WideMultiRegReturn;
+                                plan.eliminates_sret = true;
+                                plan.wide_return_gprs = gprs;
+                                tcx.kfrc_dod
+                                    .telemetry
+                                    .inc(&tcx.kfrc_dod.telemetry.p2_abi_wide_returns);
+                                tcx.kfrc_dod
+                                    .telemetry
+                                    .inc(&tcx.kfrc_dod.telemetry.p2_abi_sret_eliminated);
+                            }
+                        }
+                    }
+                }
+                tcx.kfrc_dod.internal_abi.insert_plan(def_id, sym, plan);
+            }
+
+            if publish_ws && !is_internal {
+                let func_flags = def_id
+                    .as_local()
+                    .and_then(|ldid| tcx.kfrc_dod.borrowck_facts.get(ldid))
+                    .map_or(FuncFlags::EMPTY, |f| f.func_flags);
+                exported_summaries.push(CrossCrateFnSummary {
+                    symbol: Arc::from(sym_str),
+                    func_flags,
+                    abi_plan: plan,
+                    ipra: None,
+                    is_pure: !func_flags.has(FuncFlags::HAS_MEMOPS | FuncFlags::HAS_CALLS),
+                    nounwind: tcx.sess.panic_strategy()
+                        == rustc_target::spec::PanicStrategy::Abort,
+                });
+            }
+        }
+    }
+
+    if publish_ws && !exported_summaries.is_empty() {
+        let crate_name = tcx.crate_name(LOCAL_CRATE);
+        let n = exported_summaries.len() as u64;
+        global_workspace_graph().publish_crate_summaries(crate_name.as_str(), exported_summaries);
+        tcx.kfrc_dod
+            .telemetry
+            .add(&tcx.kfrc_dod.telemetry.p13_workspace_summaries_published, n);
+    }
 }

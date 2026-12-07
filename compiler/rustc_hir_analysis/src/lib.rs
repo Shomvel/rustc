@@ -192,6 +192,25 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
         let _: R = tcx.ensure_ok().crate_inherent_impls_overlap_check(());
     });
 
+    // KFRC-PATCH: Pillar 13 (Signature-Level Early Pipelining) & Pillar 7 (Closed-World CHA).
+    // Immediately after coherence & item signatures settle (BEFORE body typeck/borrowck/codegen),
+    // notify WorkspaceMemoryGraph so pipelined downstream crates can begin analysis, and populate
+    // `ClosedChaTable` for crate-private / closed-world traits from already-computed coherence impls.
+    if tcx.sess.opts.unstable_opts.kfrc_dod || tcx.sess.opts.unstable_opts.kfrc_codesign {
+        let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+        rustc_middle::rustc_kfrc_dod::global_workspace_graph()
+            .signal_signatures_ready(crate_name.as_str());
+        tcx.kfrc_dod
+            .telemetry
+            .inc(&tcx.kfrc_dod.telemetry.p13_workspace_sigs_signaled);
+
+        if tcx.sess.opts.unstable_opts.kfrc_codesign
+            || std::env::var_os("KFRC_BACKEND").is_some_and(|v| v == "cfg")
+        {
+            build_closed_world_cha(tcx);
+        }
+    }
+
     tcx.sess.time("emit_ast_lowering_delayed_lints", || {
         // sanity check in debug mode that all lints are really noticed
         // and we really will emit them all in the loop right below.
@@ -273,7 +292,12 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
         });
     }
 
-    tcx.ensure_ok().check_unused_traits(());
+    // KFRC-PATCH: `check_unused_traits` is a pure lint; skip when `--cap-lints=allow`.
+    if !(tcx.sess.opts.unstable_opts.kfrc_dod
+        && tcx.sess.opts.lint_cap == Some(rustc_session::lint::Level::Allow))
+    {
+        tcx.ensure_ok().check_unused_traits(());
+    }
 }
 
 /// Lower a [`hir::Ty`] to a [`Ty`].
@@ -305,4 +329,90 @@ pub fn lower_const_arg_for_rustdoc<'tcx>(
 ) -> Const<'tcx> {
     let env_def_id = tcx.hir_get_parent_item(hir_ct.hir_id);
     collect::ItemCtxt::new(tcx, env_def_id.def_id).lowerer().lower_const_arg(hir_ct, ty)
+}
+
+// KFRC-PATCH: Pillar 7 — Whole-Crate / Closed-World Class Hierarchy Analysis (CHA).
+// Inspects coherence's already-computed `trait_impls_of` for crate-private traits
+// (or all traits in closed-world `--crate-type bin` builds) and publishes static
+// devirtualization targets (`SingleImpl` / `SmallImplSet`) into `tcx.kfrc_dod.closed_cha`.
+fn build_closed_world_cha(tcx: TyCtxt<'_>) {
+    use std::hash::{Hash, Hasher};
+
+    use rustc_data_structures::fx::FxHasher;
+    use rustc_middle::rustc_kfrc_dod::{ChaImplTarget, ClosedTraitResolution, SmallVec};
+    use rustc_session::config::CrateType;
+
+    let crate_types = tcx.crate_types();
+    let is_closed_bin = crate_types.len() == 1 && crate_types[0] == CrateType::Executable;
+
+    for item_id in tcx.hir_free_items() {
+        let local_def_id = item_id.owner_id.def_id;
+        if !matches!(tcx.def_kind(local_def_id), DefKind::Trait) {
+            continue;
+        }
+        let trait_def_id = local_def_id.to_def_id();
+
+        // Strictly respect closed-world soundness boundary:
+        // Only treat a trait as closed if it is crate-private (`!is_public`) OR we are
+        // building a standalone closed-world executable (`--crate-type bin`).
+        let is_crate_private = !tcx.visibility(trait_def_id).is_public();
+        if !is_crate_private && !is_closed_bin {
+            tcx.kfrc_dod.closed_cha.insert(trait_def_id, ClosedTraitResolution::Open);
+            continue;
+        }
+
+        tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.p7_cha_traits_analyzed);
+
+        let impls = tcx.trait_impls_of(trait_def_id);
+        let mut targets: SmallVec<[ChaImplTarget; 4]> = SmallVec::new();
+        let mut has_blanket = false;
+
+        for &impl_did in impls.blanket_impls() {
+            has_blanket = true;
+            if targets.len() < 4 {
+                targets.push(ChaImplTarget {
+                    impl_def_id: impl_did,
+                    self_ty_hash: 0,
+                    is_generic_or_blanket: true,
+                });
+            }
+        }
+        if !has_blanket {
+            for (_simp_ty, impl_list) in impls.non_blanket_impls() {
+                for &impl_did in impl_list {
+                    if targets.len() >= 4 {
+                        break;
+                    }
+                    let is_generic = tcx.generics_of(impl_did).count() > 0;
+                    let mut h = FxHasher::default();
+                    impl_did.hash(&mut h);
+                    targets.push(ChaImplTarget {
+                        impl_def_id: impl_did,
+                        self_ty_hash: h.finish(),
+                        is_generic_or_blanket: is_generic,
+                    });
+                }
+            }
+        }
+
+        let resolution = if has_blanket || targets.len() > 3 {
+            ClosedTraitResolution::Open
+        } else if targets.is_empty() {
+            ClosedTraitResolution::Uninhabited
+        } else if targets.len() == 1 && !targets[0].is_generic_or_blanket {
+            tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.p7_cha_single_impl);
+            ClosedTraitResolution::SingleImpl(targets[0])
+        } else if targets.iter().all(|t| !t.is_generic_or_blanket) {
+            let mut small: SmallVec<[ChaImplTarget; 3]> = SmallVec::new();
+            for t in targets {
+                small.push(t);
+            }
+            tcx.kfrc_dod.telemetry.inc(&tcx.kfrc_dod.telemetry.p7_cha_small_set);
+            ClosedTraitResolution::SmallImplSet(small)
+        } else {
+            ClosedTraitResolution::Open
+        };
+
+        tcx.kfrc_dod.closed_cha.insert(trait_def_id, resolution);
+    }
 }

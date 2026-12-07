@@ -88,6 +88,9 @@ mod values;
 
 #[macro_use]
 pub mod query;
+
+// KFRC-PATCH: Re-export DOD core crate for all downstream compiler passes & external backends.
+pub use rustc_kfrc_dod;
 #[macro_use]
 pub mod dep_graph;
 

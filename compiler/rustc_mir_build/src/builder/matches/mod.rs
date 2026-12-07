@@ -2869,7 +2869,21 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
     /// Some bindings are introduced when producing HIR from the AST and don't
     /// actually exist in the source. Skip producing debug info for those when
     /// we can recognize them.
+    // KFRC-PATCH: Skip VarDebugInfo generation when debuginfo=0, dump_mir is off,
+    // and --cap-lints=allow is active (dependency crates don't need variable debug maps).
+    pub(crate) fn should_emit_var_debug_info(&self) -> bool {
+        let opts = &self.tcx.sess.opts;
+        !(opts.unstable_opts.kfrc_dod
+            && opts.debuginfo == rustc_session::config::DebugInfo::None
+            && opts.unstable_opts.dump_mir.is_none()
+            && opts.lint_cap == Some(rustc_session::lint::Level::Allow))
+    }
+
     fn should_emit_debug_info_for_binding(&self, name: Symbol, var_id: LocalVarId) -> bool {
+        if !self.should_emit_var_debug_info() {
+            self.tcx.kfrc_dod.telemetry.inc(&self.tcx.kfrc_dod.telemetry.var_debug_info_skipped);
+            return false;
+        }
         // For now we only recognize the output of desugaring assigns.
         if name != sym::lhs {
             return true;

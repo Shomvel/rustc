@@ -1,0 +1,12 @@
+[package]
+name = "rustc_kfrc_dod"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+# tidy-alphabetical-start
+rustc_data_structures = { path = "../rustc_data_structures" }
+rustc_hir = { path = "../rustc_hir" }
+rustc_span = { path = "../rustc_span" }
+smallvec = "1.8.1"
+# tidy-alphabetical-end

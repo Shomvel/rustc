@@ -1224,7 +1224,19 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         // diverge cleanup pads ready in case that drop panics.
         let needs_cleanup = self.scopes.scopes.last().is_some_and(|scope| scope.needs_cleanup());
         let is_coroutine = self.coroutine.is_some();
-        let unwind_to = if needs_cleanup { self.diverge_cleanup() } else { DropIdx::MAX };
+        // KFRC-PATCH: Pillar 6 — Skip unwind cleanup drop pads when `panic=abort` elision is active.
+        let skip_unwind = self.skip_unwind_cleanup_for_panic_abort();
+        let unwind_to = if needs_cleanup && !skip_unwind {
+            self.diverge_cleanup()
+        } else {
+            if needs_cleanup && skip_unwind {
+                self.tcx
+                    .kfrc_dod
+                    .telemetry
+                    .inc(&self.tcx.kfrc_dod.telemetry.p6_unwind_cleanups_elided);
+            }
+            DropIdx::MAX
+        };
 
         let scope = self.scopes.scopes.last().expect("leave_top_scope called with no scopes");
         let has_async_drops = is_coroutine
@@ -1636,6 +1648,20 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         cached_drop
     }
 
+    // KFRC-PATCH: Pillar 6 — `panic=abort` zero-cleanup MIR elision check.
+    // Eliminates unwind cleanup blocks, drop-on-unwind edges, and unwind drop flags at MIR birth.
+    #[inline]
+    fn skip_unwind_cleanup_for_panic_abort(&self) -> bool {
+        if self.coroutine.is_some() || self.tcx.sess.panic_strategy().unwinds() {
+            return false;
+        }
+        let opts = &self.tcx.sess.opts;
+        opts.unstable_opts.kfrc_no_unwind_mir
+            || (opts.unstable_opts.kfrc_dod
+                && (opts.lint_cap == Some(rustc_session::lint::Level::Allow)
+                    || opts.unstable_opts.kfrc_codesign))
+    }
+
     /// Prepares to create a path that performs all required cleanup for a
     /// terminator that can unwind at the given basic block.
     ///
@@ -1653,6 +1679,32 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             ),
             "diverge_from called on block with terminator that cannot unwind."
         );
+
+        // KFRC-PATCH: Pillar 6 — Under `-C panic=abort`, skip constructing unwind cleanup paths.
+        // If a `Drop` terminator pre-allocated an `assign_unwind` cleanup block, terminate it as
+        // `Unreachable` and detach it so every block retains a valid terminator.
+        if self.skip_unwind_cleanup_for_panic_abort() {
+            let term = self.cfg.block_data_mut(start).terminator_mut();
+            let source_info = term.source_info;
+            let detached_bb = match &mut term.kind {
+                TerminatorKind::Drop { unwind, .. } => {
+                    if let UnwindAction::Cleanup(bb) = *unwind {
+                        *unwind = UnwindAction::Continue;
+                        Some(bb)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(bb) = detached_bb {
+                if self.cfg.block_data(bb).terminator.is_none() {
+                    self.cfg.terminate(bb, source_info, TerminatorKind::Unreachable);
+                }
+            }
+            self.tcx.kfrc_dod.telemetry.inc(&self.tcx.kfrc_dod.telemetry.p6_unwind_cleanups_elided);
+            return;
+        }
 
         let next_drop = self.diverge_cleanup();
         self.scopes.unwind_drops.add_entry_point(start, next_drop);
@@ -1877,9 +1929,12 @@ where
                 //
                 // We adjust this BEFORE we create the drop (e.g., `drops[n]`)
                 // because `drops[n]` should unwind to `drops[n-1]`.
-                debug_assert_eq!(unwind_drops.drop_nodes[unwind_to].data.local, drop_data.local);
-                debug_assert_eq!(unwind_drops.drop_nodes[unwind_to].data.kind, drop_data.kind);
-                unwind_to = unwind_drops.drop_nodes[unwind_to].next;
+                // KFRC-PATCH: Pillar 6 — When `unwind_to == DropIdx::MAX`, unwind drops are elided.
+                if unwind_to != DropIdx::MAX {
+                    debug_assert_eq!(unwind_drops.drop_nodes[unwind_to].data.local, drop_data.local);
+                    debug_assert_eq!(unwind_drops.drop_nodes[unwind_to].data.kind, drop_data.kind);
+                    unwind_to = unwind_drops.drop_nodes[unwind_to].next;
+                }
 
                 if let Some(idx) = dropline_to {
                     debug_assert_eq!(coroutine_drops.drop_nodes[idx].data.local, drop_data.local);
@@ -1895,7 +1950,9 @@ where
                     continue;
                 }
 
-                unwind_drops.add_entry_point(block, unwind_to);
+                if unwind_to != DropIdx::MAX {
+                    unwind_drops.add_entry_point(block, unwind_to);
+                }
                 if let Some(to) = dropline_to
                     && is_async_drop(local)
                 {
