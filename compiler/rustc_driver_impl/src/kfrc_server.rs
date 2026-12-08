@@ -1,16 +1,170 @@
 //! Persistent compilation daemon (`rustc --kfrc-server <socket_path>`).
 //!
-//! Keeps `librustc_driver`, `libLLVM`, and the process-global read-only
-//! `PersistentMetadataCache` + `InMemoryRmetaRegistry` warm in memory across
+//! Keeps `librustc_driver`, `libLLVM`, `librustc_codegen_kfrc`, and the process-global
+//! read-only `PersistentMetadataCache` + `InMemoryRmetaRegistry` warm in memory across
 //! multi-crate workspace builds (Topics A & G), eliminating per-crate OS process
 //! startup, dynamic linker relocation, and repeated `libcore`/`liballoc`/`libstd`
 //! `.rlib` unpacking and metadata validation.
+//!
+//! Supports three request modes:
+//! 1. `__KFRC_STREAM__`: Concurrent per-crate Cargo mode — dispatches incoming
+//!    `RUSTC_WRAPPER` requests across a persistent warm worker pool with isolated
+//!    `SESSION_GLOBALS`, per-session `logical_env` (zero global `env::set_var` races),
+//!    `CwdGate` synchronization, and live framed stderr streaming (so Cargo receives
+//!    JSON diagnostics and `artifact-notification` messages immediately).
+//! 2. `__KFRC_WORKSPACE__`: Single-request concurrent batch compilation of N crates.
+//! 3. Legacy single-crate request: Synchronous request/response compatible with
+//!    `scripts/kfrc_dod_bench.py`.
+
+#[cfg(unix)]
+struct CwdGate {
+    state: std::sync::Mutex<(Option<String>, usize)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(unix)]
+struct CwdLease<'a> {
+    gate: &'a CwdGate,
+    restore_cwd: Option<String>,
+}
+
+#[cfg(unix)]
+impl Drop for CwdLease<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.1 = st.1.saturating_sub(1);
+        if st.1 == 0 {
+            if let Some(ref prev) = self.restore_cwd {
+                if std::env::set_current_dir(prev).is_ok() {
+                    st.0 = Some(prev.clone());
+                }
+            }
+            self.gate.cv.notify_all();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl CwdGate {
+    fn new() -> Self {
+        let cur = std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned());
+        Self { state: std::sync::Mutex::new((cur, 0)), cv: std::sync::Condvar::new() }
+    }
+
+    fn acquire(&self, cwd: &str) -> Result<CwdLease<'_>, String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if cwd.is_empty() || st.0.as_deref() == Some(cwd) {
+            st.1 += 1;
+            return Ok(CwdLease { gate: self, restore_cwd: None });
+        }
+        while st.1 > 0 {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            if st.0.as_deref() == Some(cwd) {
+                st.1 += 1;
+                return Ok(CwdLease { gate: self, restore_cwd: None });
+            }
+        }
+        let prev = st.0.clone();
+        std::env::set_current_dir(cwd).map_err(|err| format!("chdir `{cwd}` failed: {err}"))?;
+        st.0 = Some(cwd.to_owned());
+        st.1 = 1;
+        Ok(CwdLease { gate: self, restore_cwd: prev })
+    }
+}
+
+#[cfg(unix)]
+struct StreamFrameWriter {
+    stream: std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>,
+}
+
+#[cfg(unix)]
+impl std::io::Write for StreamFrameWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hdr = [0u8; 5];
+        hdr[0] = 1; // stderr data frame
+        hdr[1..5].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+        stream.write_all(&hdr)?;
+        stream.write_all(buf)?;
+        stream.flush()?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        stream.flush()
+    }
+}
+
+#[cfg(unix)]
+struct KfrcServerCallbacks {
+    inner: crate::TimePassesCallbacks,
+    env_vars: Vec<(String, String)>,
+    stream: Option<std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>>,
+}
+
+#[cfg(unix)]
+impl crate::Callbacks for KfrcServerCallbacks {
+    #[allow(rustc::bad_opt_access)]
+    fn config(&mut self, config: &mut rustc_interface::interface::Config) {
+        self.inner.config(config);
+        for (k, v) in &self.env_vars {
+            config.opts.logical_env.insert(k.clone(), v.clone());
+        }
+        if let Some(stream) = self.stream.clone() {
+            let error_format = config.opts.error_format;
+            let link_only = config.opts.unstable_opts.link_only;
+            let ui_testing = config.opts.unstable_opts.ui_testing;
+            let ignored_dirs = config.opts.unstable_opts.ignore_directory_in_diagnostics_source_blocks.clone();
+            let macro_backtrace = config.opts.unstable_opts.macro_backtrace;
+            let track_diagnostics = config.opts.unstable_opts.track_diagnostics;
+            let terminal_url = match config.opts.unstable_opts.terminal_urls {
+                rustc_errors::TerminalUrl::Auto | rustc_errors::TerminalUrl::No => {
+                    rustc_errors::TerminalUrl::No
+                }
+                rustc_errors::TerminalUrl::Yes => rustc_errors::TerminalUrl::Yes,
+            };
+            config.psess_created = Some(Box::new(move |psess| {
+                if let rustc_session::config::ErrorOutputType::Json {
+                    pretty,
+                    json_rendered,
+                    color_config,
+                } = error_format
+                {
+                    let sm = if link_only { None } else { Some(psess.clone_source_map()) };
+                    let translator = rustc_errors::translation::Translator::with_fallback_bundle(
+                        crate::DEFAULT_LOCALE_RESOURCES.to_vec(),
+                        false,
+                    );
+                    let emitter = rustc_errors::json::JsonEmitter::new(
+                        Box::new(StreamFrameWriter { stream }),
+                        sm,
+                        translator,
+                        pretty,
+                        json_rendered,
+                        color_config,
+                    )
+                    .ui_testing(ui_testing)
+                    .ignored_directories_in_source_blocks(ignored_dirs)
+                    .macro_backtrace(macro_backtrace)
+                    .track_diagnostics(track_diagnostics)
+                    .terminal_url(terminal_url);
+                    psess.dcx().set_emitter(Box::new(emitter));
+                }
+            }));
+        }
+    }
+}
 
 #[cfg(unix)]
 pub(crate) fn run_server(sock_path: &str) -> ! {
-    use std::io::Read;
-    use std::os::unix::net::UnixListener;
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Instant;
 
     use crate::{TimePassesCallbacks, catch_with_exit_code, run_compiler};
@@ -37,7 +191,52 @@ pub(crate) fn run_server(sock_path: &str) -> ! {
         }
     };
 
-    eprintln!("[kfrc-server] listening on {sock_path} (persistent CStore + in-mem rmeta active)");
+    let cwd_gate = Arc::new(CwdGate::new());
+
+    // Persistent concurrent worker pool for Cargo `__KFRC_STREAM__` requests.
+    // Each worker runs in isolated `WorkspaceCtxt` mode (own 1T Rayon pool + thread-local
+    // `SESSION_GLOBALS`, sharing immutable `PersistentMetadataCache` + `WorkspaceMemoryGraph`).
+    type StreamJob = (UnixStream, String, Vec<String>, Vec<(String, String)>);
+    let (stream_tx, stream_rx) = mpsc::channel::<StreamJob>();
+    let shared_stream_rx = Arc::new(Mutex::new(stream_rx));
+    let n_workers = std::thread::available_parallelism().map_or(4, usize::from).clamp(4, 32);
+    for slot_id in 0..n_workers {
+        let rx = Arc::clone(&shared_stream_rx);
+        let _ = std::thread::Builder::new()
+            .name(format!("kfrc-srv-{slot_id}"))
+            .spawn(move || {
+                rustc_interface::util::set_workspace_concurrent_thread(true);
+                loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    let Ok((stream, _cwd, args, env_vars)) = job else {
+                        break;
+                    };
+                    let shared_stream = Arc::new(Mutex::new(stream));
+                    // Client pre-absolutizes all relative CLI paths against its cwd, so
+                    // concurrent Cargo jobs execute 100% lock-free with zero global `chdir`.
+                    let mut callbacks = KfrcServerCallbacks {
+                        inner: TimePassesCallbacks::default(),
+                        env_vars,
+                        stream: Some(Arc::clone(&shared_stream)),
+                    };
+                    let exit_code =
+                        catch_with_exit_code(|| run_compiler(&args, &mut callbacks));
+                    let mut s = shared_stream.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut end_hdr = [0u8; 5];
+                    end_hdr[0] = 0; // exit status frame
+                    end_hdr[1..5].copy_from_slice(&exit_code.to_le_bytes());
+                    let _ = s.write_all(&end_hdr);
+                    let _ = s.flush();
+                }
+            });
+    }
+
+    eprintln!(
+        "[kfrc-server] listening on {sock_path} (workers={n_workers}, persistent CStore + concurrent Cargo streaming active)"
+    );
 
     for stream_res in listener.incoming() {
         let mut stream = match stream_res {
@@ -76,12 +275,15 @@ pub(crate) fn run_server(sock_path: &str) -> ! {
             std::process::exit(0);
         }
 
+        // Concurrent streaming Cargo request: dispatch immediately without blocking accept loop!
+        if args.first().map(|s| s.as_str()) == Some("__KFRC_STREAM__") {
+            let real_args: Vec<String> = args.into_iter().skip(1).collect();
+            let _ = stream_tx.send((stream, cwd, real_args, env_vars));
+            continue;
+        }
+
         // KFRC-PATCH: Wave 3 — Single-process concurrent `WorkspaceCtxt` batch compilation.
         // Protocol: args = ["__KFRC_WORKSPACE__", crate1_args..., "__KFRC_SEP__", crate2_args..., ...]
-        // Compiles all workspace crates concurrently inside one single address space (1 thread
-        // per crate across N cores, strictly thread-local `SESSION_GLOBALS`, sharing immutable
-        // `std` `CrateMetadataSnapshot` + `PersistentMetadataCache` + `WorkspaceMemoryGraph`
-        // + `InMemoryRmetaRegistry` + background `kfrc-gc-reaper`!).
         if args.first().map(|s| s.as_str()) == Some("__KFRC_WORKSPACE__") {
             let mut batches: Vec<Vec<String>> = Vec::new();
             let mut cur: Vec<String> = Vec::new();
@@ -98,8 +300,6 @@ pub(crate) fn run_server(sock_path: &str) -> ! {
                 batches.push(cur);
             }
 
-            // KFRC-PATCH: Persistent warm workspace worker slots so each slot keeps its
-            // 1T `rustc-ws-slot` Rayon pool + `sync::Registry` warm across batch requests.
             type WsTask = (Vec<String>, std::sync::mpsc::SyncSender<(i32, f64)>);
             static WS_WORKERS: std::sync::OnceLock<
                 std::sync::Mutex<Vec<std::sync::mpsc::SyncSender<WsTask>>>,
@@ -151,42 +351,23 @@ pub(crate) fn run_server(sock_path: &str) -> ! {
             continue;
         }
 
-        let prev_cwd = std::env::current_dir().ok();
-        if !cwd.is_empty() {
-            if let Err(err) = std::env::set_current_dir(&cwd) {
-                let _ = write_response(&mut stream, 1, &format!("chdir `{cwd}` failed: {err}"));
+        // Legacy synchronous single-crate request (e.g. `scripts/kfrc_dod_bench.py` with `-Zthreads=N`).
+        let _lease = match cwd_gate.acquire(&cwd) {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = write_response(&mut stream, 1, &err);
                 continue;
             }
-        }
-
-        // Apply request-scoped env overrides and remember old values to restore cleanly.
-        let mut saved_env: Vec<(String, Option<std::ffi::OsString>)> =
-            Vec::with_capacity(env_vars.len());
-        for (k, v) in &env_vars {
-            saved_env.push((k.clone(), std::env::var_os(k)));
-            // SAFETY: Request handling in the server loop is serialized at session boundary.
-            unsafe {
-                std::env::set_var(k, v);
-            }
-        }
+        };
 
         let t0 = Instant::now();
-        let mut callbacks = TimePassesCallbacks::default();
+        let mut callbacks = KfrcServerCallbacks {
+            inner: TimePassesCallbacks::default(),
+            env_vars,
+            stream: None,
+        };
         let exit_code = catch_with_exit_code(|| run_compiler(&args, &mut callbacks));
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        for (k, old) in saved_env {
-            // SAFETY: Restoring request-scoped env variables after session exit.
-            unsafe {
-                match old {
-                    Some(v) => std::env::set_var(&k, v),
-                    None => std::env::remove_var(&k),
-                }
-            }
-        }
-        if let Some(prev) = prev_cwd {
-            let _ = std::env::set_current_dir(prev);
-        }
 
         let cache_entries = rustc_middle::rustc_kfrc_dod::global_metadata_cache().len();
         let inmem_entries = rustc_middle::rustc_kfrc_dod::global_inmem_rmeta().len();

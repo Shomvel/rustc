@@ -549,15 +549,23 @@ pub fn get_codegen_backend(
     backend_name: Option<&str>,
     target: &Target,
 ) -> Box<dyn CodegenBackend> {
-    static LOAD: OnceLock<unsafe fn() -> Box<dyn CodegenBackend>> = OnceLock::new();
+    // KFRC-PATCH: Cache backends by name so persistent `kfrc-server` can concurrently
+    // serve both host LLVM crates (`build.rs`, proc-macros) and target `kfrc-cfg` crates.
+    static LOAD_MAP: OnceLock<
+        std::sync::Mutex<
+            rustc_data_structures::fx::FxHashMap<String, unsafe fn() -> Box<dyn CodegenBackend>>,
+        >,
+    > = OnceLock::new();
 
-    let load = LOAD.get_or_init(|| {
-        let backend = backend_name
-            .or(target.default_codegen_backend.as_deref())
-            .or(option_env!("CFG_DEFAULT_CODEGEN_BACKEND"))
-            .unwrap_or("dummy");
+    let backend = backend_name
+        .or(target.default_codegen_backend.as_deref())
+        .or(option_env!("CFG_DEFAULT_CODEGEN_BACKEND"))
+        .unwrap_or("dummy");
 
-        match backend {
+    let map = LOAD_MAP.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let load = {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        *guard.entry(backend.to_owned()).or_insert_with(|| match backend {
             filename if filename.contains('.') => {
                 load_backend_from_dylib(early_dcx, filename.as_ref())
             }
@@ -565,8 +573,8 @@ pub fn get_codegen_backend(
             #[cfg(feature = "llvm")]
             "llvm" => rustc_codegen_llvm::LlvmCodegenBackend::new,
             backend_name => get_codegen_sysroot(early_dcx, sysroot, backend_name),
-        }
-    });
+        })
+    };
 
     // SAFETY: In case of a builtin codegen backend this is safe. In case of an external codegen
     // backend we hope that the backend links against the same rustc_driver version. If this is not

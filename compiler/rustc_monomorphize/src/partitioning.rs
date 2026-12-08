@@ -1423,7 +1423,7 @@ fn record_pre_mono_shape_erasure<'tcx>(
 
     use rustc_data_structures::fx::FxHasher;
     use rustc_middle::rustc_kfrc_dod::{ArgShape, LayoutShapeKey, ShapeErasureResult, SmallVec};
-    use rustc_middle::ty::{self, TypingEnv};
+    use rustc_middle::ty::{self, TypeVisitableExt, TypingEnv};
 
     let typing_env = TypingEnv::fully_monomorphized();
     let ptr_bytes = tcx.data_layout.pointer_size().bytes();
@@ -1444,6 +1444,10 @@ fn record_pre_mono_shape_erasure<'tcx>(
         for (arg_idx, arg) in instance.args.iter().enumerate() {
             match arg.kind() {
                 ty::GenericArgKind::Type(ty) => {
+                    if ty.has_escaping_bound_vars() {
+                        eligible = false;
+                        break;
+                    }
                     let Ok(layout) = tcx.layout_of(typing_env.as_query_input(ty)) else {
                         eligible = false;
                         break;
@@ -1584,7 +1588,7 @@ fn compute_internal_abi_and_workspace_summaries<'tcx>(
         CrossCrateFnSummary, FuncFlags, InternalAbiPlan, InternalCallingConv,
         global_workspace_graph,
     };
-    use rustc_middle::ty::TypingEnv;
+    use rustc_middle::ty::{TypeVisitableExt, TypingEnv};
 
     let typing_env = TypingEnv::fully_monomorphized();
     let mut exported_summaries: Vec<CrossCrateFnSummary> = Vec::new();
@@ -1624,7 +1628,9 @@ fn compute_internal_abi_and_workspace_summaries<'tcx>(
                     let abi = sig.abi();
                     // Strict Pillar 2 soundness boundary: ONLY crate-internal `extern "Rust"` fns.
                     if abi == ExternAbi::Rust {
-                        let ret_ty = sig.output().skip_binder();
+                        let sig_erased =
+                            tcx.normalize_erasing_late_bound_regions(typing_env, sig);
+                        let ret_ty = sig_erased.output();
                         let is_cold = fn_attrs.flags.contains(CodegenFnAttrFlags::COLD)
                             || ret_ty.is_never();
                         if is_cold {
@@ -1632,8 +1638,9 @@ fn compute_internal_abi_and_workspace_summaries<'tcx>(
                             tcx.kfrc_dod
                                 .telemetry
                                 .inc(&tcx.kfrc_dod.telemetry.p2_abi_cold_preserve_most);
-                        } else if let Ok(ret_layout) =
-                            tcx.layout_of(typing_env.as_query_input(ret_ty))
+                        } else if !ret_ty.has_escaping_bound_vars()
+                            && let Ok(ret_layout) =
+                                tcx.layout_of(typing_env.as_query_input(ret_ty))
                         {
                             let bytes = ret_layout.size.bytes();
                             plan.return_bytes = bytes.min(u16::MAX as u64) as u16;
